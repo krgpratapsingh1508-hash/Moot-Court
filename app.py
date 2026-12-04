@@ -1,0 +1,6245 @@
+import streamlit as st
+import pandas as pd
+import os
+import re
+import base64
+import json
+import io
+import time
+import re as _re_notice_link  # 🟢 Notice Board me URL detect karke clickable link banane ke liye
+import html as _html_escape_lib  # 🟢 Notice text ko safely HTML-escape karne ke liye
+import requests  # 🟢 P10 naam-transliteration (Google Input Tools) ke liye
+import streamlit.components.v1 as components
+P1_DEFAULT_COURSE = "Intellectual Property Rights in the age of AI"
+P1_DEFAULT_DURATION = "30 Hours"
+
+# ==========================================================
+# 🆓 FREE Image padhna: Google Gemini API (free tier) — GEMINI_API_KEY ho to pehle yahi use hota hai,
+#    nahi ho to purana Claude (ANTHROPIC_API_KEY) chalta hai.
+# ==========================================================
+GEMINI_OCR_MODELS = ["gemini-4-hydrogen", "gemini-flash-latest", "gemini-2.5-flash"]   # ✏️ pehla chalega; na mile (404) ya limit ho to agla try hoga
+
+
+# 📚 Paper ke hisab se Subject yaad rakhna: (Year/Sem + Paper) -> Subject  (S7.2 me type karo, S7.6 me wahi Paper ke sath aayega)
+def _p7_subj_file():
+    try:
+        _b = os.path.dirname(os.path.abspath(__file__))
+    except NameError:
+        _b = os.getcwd()
+    return os.path.join(_b, "p7_paper_subjects.json")
+
+
+def _p7_subj_map():
+    if "p7_paper_subject_map" not in st.session_state:
+        _d = {}
+        try:
+            import json as _j0
+            with open(_p7_subj_file(), "r", encoding="utf-8") as _fh:
+                _d = _j0.load(_fh) or {}
+        except Exception:
+            _d = {}
+        st.session_state["p7_paper_subject_map"] = _d
+    return st.session_state["p7_paper_subject_map"]
+
+
+def _p7_subj_ctx(scope, paper):
+    import re as _r0
+    return str(scope).strip().upper() + "|" + _r0.sub(r"\s+", "", str(paper)).lower().replace("paper-", "paper")
+
+
+def _p7_subj_get(scope, paper):
+    return str(_p7_subj_map().get(_p7_subj_ctx(scope, paper), "") or "").strip()
+
+
+def _p7_subj_set(scope, paper, subject):
+    _m = _p7_subj_map()
+    _k = _p7_subj_ctx(scope, paper)
+    if str(_m.get(_k, "")) == str(subject):
+        return
+    if subject:
+        _m[_k] = subject
+    else:
+        _m.pop(_k, None)
+    try:
+        import json as _j1
+        with open(_p7_subj_file(), "w", encoding="utf-8") as _fh:
+            _j1.dump(_m, _fh, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _p7_gemini_key():
+    _k = None
+    try:
+        _k = st.secrets.get("GEMINI_API_KEY") or st.secrets.get("GOOGLE_API_KEY")
+    except Exception:
+        _k = None
+    return _k or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+
+
+def _p7_gemini_rows(data_url, prompt):
+    """Image + prompt Gemini ko bhejta hai (free tier). Return: (rows, error). rows = JSON ke "rows" ki list."""
+    import re as _re, json as _json
+    try:
+        import requests as _rq
+    except Exception:
+        return None, "'requests' package नहीं मिला — requirements.txt में requests जोड़ें।"
+    _key = _p7_gemini_key()
+    _m = _re.match(r"data:(image/[A-Za-z0-9.+-]+);base64,(.*)", str(data_url), _re.S)
+    if not _m:
+        return None, "Image पढ़ने लायक format में नहीं मिली।"
+    _body = {
+        "contents": [{"parts": [
+            {"inline_data": {"mime_type": _m.group(1), "data": _m.group(2)}},
+            {"text": prompt},
+        ]}],
+        "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
+    }
+    _last = "Gemini से जवाब नहीं मिला।"
+    _tried = []
+    _models = list(GEMINI_OCR_MODELS)
+    # 🔎 Google se is key ke liye abhi chalne wale models ki live list (naam badal jaye to bhi chalega)
+    try:
+        _lr = _rq.get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200",
+                      headers={"x-goog-api-key": _key}, timeout=30)
+        if _lr.status_code == 200:
+            _found = []
+            for _mm in _lr.json().get("models", []):
+                _nm = str(_mm.get("name", "")).replace("models/", "")
+                _low = _nm.lower()
+                if ("generateContent" in (_mm.get("supportedGenerationMethods") or [])) and "flash" in _low \
+                        and not any(_x in _low for _x in ("image", "tts", "live", "audio", "embed", "robotics", "computer")):
+                    _found.append(_nm)
+            # lite wale baad me, baaki naya (bada naam) pehle
+            _found.sort(key=lambda _n: ("lite" in _n.lower(), _n), reverse=False)
+            _nolite = sorted([_n for _n in _found if "lite" not in _n.lower()], reverse=True)
+            _lite = sorted([_n for _n in _found if "lite" in _n.lower()], reverse=True)
+            _models = [_n for _n in (_nolite + _lite)] + [_m0 for _m0 in _models if _m0 not in _found]
+    except Exception:
+        pass
+    for _model in _models:
+        _tried.append(_model)
+        try:
+            _r = _rq.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{_model}:generateContent",
+                headers={"x-goog-api-key": _key, "Content-Type": "application/json"},
+                json=_body, timeout=120,
+            )
+        except Exception as _e:
+            _last = f"Gemini से connect नहीं हो पाया: {_e}"
+            continue
+        if _r.status_code == 200:
+            try:
+                _parts = _r.json()["candidates"][0]["content"]["parts"]
+                _txt = "".join(_pt.get("text", "") for _pt in _parts)
+                _a, _b2 = _txt.find("{"), _txt.rfind("}")
+                if _a < 0 or _b2 <= _a:
+                    return None, "Image से कोई table नहीं पढ़ी जा सकी।"
+                return list(_json.loads(_txt[_a:_b2 + 1]).get("rows", [])), None
+            except Exception as _e:
+                return None, f"Gemini का जवाब समझ नहीं आया: {_e}"
+        if _r.status_code == 404:
+            _last = "Gemini का कोई model नहीं मिला (आज़माए: " + ", ".join(_tried[:6]) + ") — GEMINI_API_KEY जाँचें या GEMINI_OCR_MODELS में सही नाम लिखें।"
+            continue          # agla model try karo
+        if _r.status_code == 429:
+            _last = "Gemini की free limit (प्रति मिनट/दिन) अभी पूरी हो गई — थोड़ी देर बाद दोबारा कोशिश करें।"
+            continue          # ho sakta hai is model ki free limit na ho, agla try karo
+        if _r.status_code in (400, 401, 403):
+            return None, f"Gemini key/request में समस्या ({_r.status_code}): {_r.text[:200]}"
+        _last = f"Gemini error {_r.status_code}: {_r.text[:200]}"
+    return None, _last
+
+
+F7_OCR_MODEL = "claude-sonnet-5-5"   # ✏️ image padhne wala model
+
+
+def _p7_f7_ocr_image(data_url, n_papers):
+    """F7 ki image (marks sheet ki photo/screenshot) se CCE-1/2/3 ke numbers padhta hai (Claude vision).
+    Return: (rows, error). rows = [{"s_no": "1", "roll": "25360001", "papers": [[c1,c2,c3], ...]}, ...]"""
+    import re as _re, json as _json
+    _prompt = (
+        "This image is a marks sheet / CCE list for college students. The table normally has columns: S. No., Roll No., "
+        f"then for each Paper (Paper-1, Paper-2 ...) four columns CCE-1, CCE-2, CCE-3, Total, and finally a Master Total. "
+        f"There are at most {int(n_papers)} papers. Some images may show only CCE-1/2/3 without the Total columns, or may show only one paper.\n"
+        "Read EVERY student row. For each row return the S. No., the Roll No. (or ID printed in that column) and, for each paper in order, "
+        "ONLY the three CCE marks (CCE-1, CCE-2, CCE-3). Do NOT return the Total or Master Total columns.\n"
+        "Rules: marks are numbers (may have a decimal point) or the text AB for absent. If a cell is empty or you cannot read it with certainty, use an empty string \"\" - never guess or calculate.\n"
+        "Return ONLY valid JSON, no markdown, in exactly this shape:\n"
+        '{"rows":[{"s_no":"1","roll":"25360001","papers":[["15","12","13"],["11","14","AB"]]}]}'
+    )
+    if _p7_gemini_key():
+        return _p7_gemini_rows(data_url, _prompt)   # 🆓 free Gemini
+    _key = None
+    try:
+        _key = st.secrets.get("ANTHROPIC_API_KEY")
+    except Exception:
+        _key = None
+    _key = _key or os.environ.get("ANTHROPIC_API_KEY")
+    if not _key:
+        return None, "Image पढ़ने के लिए Streamlit Secrets में GEMINI_API_KEY (free) जोड़ें — aistudio.google.com से मिलती है।"
+    try:
+        import anthropic
+    except Exception:
+        return None, "'anthropic' package install नहीं है — requirements.txt में anthropic जोड़ें।"
+    _m = _re.match(r"data:(image/[A-Za-z0-9.+-]+);base64,(.*)", str(data_url), _re.S)
+    if not _m:
+        return None, "Image पढ़ने लायक format में नहीं मिली।"
+    try:
+        _client = anthropic.Anthropic(api_key=_key)
+        _resp = _client.messages.create(
+            model=F7_OCR_MODEL, max_tokens=8000,
+            messages=[{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": _m.group(1), "data": _m.group(2)}},
+                {"type": "text", "text": _prompt},
+            ]}],
+        )
+        _txt = "".join(getattr(_b, "text", "") for _b in _resp.content if getattr(_b, "type", "") == "text")
+        _a, _b2 = _txt.find("{"), _txt.rfind("}")
+        if _a < 0 or _b2 <= _a:
+            return None, "Image से कोई table नहीं पढ़ी जा सकी।"
+        _data = _json.loads(_txt[_a:_b2 + 1])
+        return list(_data.get("rows", [])), None
+    except Exception as _e:
+        return None, f"Image पढ़ने में समस्या: {_e}"
+
+
+# ==========================================================
+# ⚙️ स्टेप 1: पेज का लेआउट सेट करें और डिफ़ॉल्ट थीम्स बनाएं
+# ==========================================================
+st.set_page_config(layout="wide", page_title="Permanent Shared Live Database")
+
+# ==========================================================
+# 🔄 UNIVERSAL UPLOAD CONVERTER: XLS / XLSX  ->  CSV  ->  DataFrame
+# Kisi bhi panel me file upload ho: agar Excel (.xls/.xlsx) hai to pehle use
+# CSV me convert kiya jata hai, fir bilkul CSV ki tarah hi aage process hota hai.
+# ==========================================================
+def _clean_raw_table(raw):
+    """Khali rows/columns hatao, upar ke title-rows chhodo, sahi header row dhundo."""
+    raw = raw.fillna("").astype(str).apply(lambda col: col.str.strip())
+    raw = raw.loc[:, (raw != "").any(axis=0)]
+    raw = raw.loc[(raw != "").any(axis=1)].reset_index(drop=True)
+    if raw.empty:
+        return pd.DataFrame()
+    counts = (raw != "").sum(axis=1)
+    hdr = int(counts[counts >= max(1, counts.max() * 0.5)].index[0])
+    header = [h if h else f"Unnamed_{i}" for i, h in enumerate(raw.iloc[hdr].tolist())]
+    body = raw.iloc[hdr + 1:].reset_index(drop=True)
+    body.columns = header
+    return body
+
+
+def _best_frame(frames):
+    """Kai sheets/tables me se sabse zyada data wali chuno."""
+    best, best_cells = pd.DataFrame(), 0
+    for f in frames:
+        cleaned = _clean_raw_table(f)
+        cells = cleaned.shape[0] * cleaned.shape[1]
+        if cells > best_cells:
+            best, best_cells = cleaned, cells
+    return best
+
+
+_UPLOAD_DIAG = {"info": ""}
+
+
+def _decode_text(raw):
+    for enc in ("utf-8-sig", "utf-16", "cp1252", "latin-1"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("latin-1", errors="ignore"), "latin-1"
+
+
+def _parse_spreadsheetml(text):
+    """Excel 2003 'XML Spreadsheet' (.xls naam se save hui XML file)."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(text.encode("utf-8"))
+    frames = []
+    for ws in root.iter():
+        if ws.tag.split("}")[-1] != "Worksheet":
+            continue
+        rows = []
+        for row in ws.iter():
+            if row.tag.split("}")[-1] != "Row":
+                continue
+            cells, col = [], 0
+            for cell in row:
+                if cell.tag.split("}")[-1] != "Cell":
+                    continue
+                idx = None
+                for k, v in cell.attrib.items():
+                    if k.split("}")[-1] == "Index":
+                        idx = int(v)
+                if idx:
+                    cells += [""] * (idx - 1 - len(cells))
+                data = next((d for d in cell if d.tag.split("}")[-1] == "Data"), None)
+                cells.append("".join(data.itertext()) if data is not None else "")
+            rows.append(cells)
+        if rows:
+            width = max(len(r) for r in rows)
+            frames.append(pd.DataFrame([r + [""] * (width - len(r)) for r in rows]))
+    return frames
+
+
+def _parse_delimited_text(raw):
+    text, enc = _decode_text(raw)
+    first = "\n".join(text.splitlines()[:20])
+    seps = {"\t": first.count("\t"), ",": first.count(","), ";": first.count(";"), "|": first.count("|")}
+    sep = max(seps, key=seps.get)
+    df_t = pd.read_csv(io.StringIO(text), sep=sep, engine="python", dtype=str,
+                       header=None, on_bad_lines="skip")
+    return [df_t]
+
+
+def convert_excel_to_csv_bytes(uploaded_file):
+    """XLS / XLSX (ya asal me HTML / XML / text wali .xls) ko CSV bytes me badalta hai.
+    File ka type extension se nahi, andar ke content se pehchana jata hai."""
+    raw = uploaded_file.getvalue()
+    head = raw[:4096].lstrip()
+    head_l = head.lower()
+    frames, kind = [], "unknown"
+    try:
+        if raw[:4] == b"PK\x03\x04":                                   # asli .xlsx
+            kind = "xlsx"
+            frames = list(pd.read_excel(io.BytesIO(raw), engine="openpyxl", dtype=str,
+                                        header=None, sheet_name=None).values())
+        elif raw[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":            # asli .xls (Excel 97-2003)
+            kind = "xls"
+            frames = list(pd.read_excel(io.BytesIO(raw), engine="xlrd", dtype=str,
+                                        header=None, sheet_name=None).values())
+        elif b"urn:schemas-microsoft-com:office:spreadsheet" in raw[:8192]:   # Excel 2003 XML
+            kind = "spreadsheetml-xml"
+            frames = _parse_spreadsheetml(_decode_text(raw)[0])
+        elif head_l.startswith(b"<") or b"<table" in head_l:          # HTML wali "fake xls"
+            kind = "html"
+            text = _decode_text(raw)[0]
+            for t in pd.read_html(io.StringIO(text)):
+                if not isinstance(t.columns, pd.RangeIndex):
+                    hdr_row = [str(c[-1] if isinstance(c, tuple) else c) for c in t.columns]
+                    t = pd.concat([pd.DataFrame([hdr_row]),
+                                   t.set_axis(range(t.shape[1]), axis=1).astype(str)], ignore_index=True)
+                frames.append(t)
+        else:                                                          # CSV / TSV text
+            kind = "text"
+            frames = _parse_delimited_text(raw)
+    except Exception as parse_err:
+        _UPLOAD_DIAG["info"] = f"type={kind}, size={len(raw)} bytes, parse error: {parse_err}"
+        raise
+    df_x = _best_frame(frames)
+    preview = raw[:120].decode("latin-1", errors="replace").replace("\n", " ").replace("\r", " ")
+    _UPLOAD_DIAG["info"] = (f"type={kind}, size={len(raw)} bytes, sheets/tables={len(frames)}, "
+                            f"rows x cols after cleanup={df_x.shape}, file start: {preview!r}")
+    if df_x.empty:
+        return b""
+    df_x = df_x.replace(r"\s00:00:00$", "", regex=True)
+    return df_x.to_csv(index=False).encode("utf-8-sig")
+
+
+def dataframe_to_excel_bytes(df_out, sheet_name="Sheet1"):
+    """DataFrame ko formatted .xlsx (bold header, auto column width, freeze row) bytes me badalta hai."""
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df_out.to_excel(writer, index=False, sheet_name=sheet_name[:31])
+        ws = writer.sheets[sheet_name[:31]]
+        for idx, col_name in enumerate(df_out.columns, start=1):
+            head_cell = ws.cell(row=1, column=idx)
+            head_cell.font = Font(bold=True)
+            head_cell.fill = PatternFill("solid", fgColor="F2F2F2")
+            head_cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            longest = max([len(str(col_name))] + [len(str(v)) for v in df_out.iloc[:, idx - 1].head(500)])
+            ws.column_dimensions[get_column_letter(idx)].width = min(max(longest + 2, 8), 45)
+        ws.freeze_panes = "A2"
+    return buf.getvalue()
+
+
+def make_password_protected_zip(file_bytes, inner_filename, password):
+    """
+    Diye gaye file bytes (e.g. .xlsx) ko ek AES-256 password-protected .zip me
+    daal kar bytes return karta hai. Extract karte waqt sahi password na daalne par
+    extraction fail ho jaata hai — yeh genuinely enforce hota hai (real, tested
+    encryption; Excel-native 'open password' jaisi buggy library nahi).
+    Requires: pyzipper (requirements.txt me `pyzipper` add karein).
+    """
+    import pyzipper
+    zip_buf = io.BytesIO()
+    with pyzipper.AESZipFile(
+        zip_buf, "w",
+        compression=pyzipper.ZIP_DEFLATED,
+        encryption=pyzipper.WZ_AES
+    ) as zf:
+        zf.setpassword(password.encode("utf-8"))
+        zf.writestr(inner_filename, file_bytes)
+    return zip_buf.getvalue()
+
+
+def read_uploaded_file_as_csv_df(uploaded_file):
+    """CSV / XLS / XLSX kuch bhi ho -> (convert to CSV if needed) -> DataFrame (sab text)."""
+    name = uploaded_file.name.lower()
+    if name.endswith((".xlsx", ".xls")):
+        csv_bytes = convert_excel_to_csv_bytes(uploaded_file)
+    else:
+        csv_bytes = uploaded_file.getvalue()
+    if not csv_bytes.strip():
+        return pd.DataFrame()
+    for enc in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            return pd.read_csv(io.BytesIO(csv_bytes), dtype=str, encoding=enc).fillna("")
+        except UnicodeDecodeError:
+            continue
+        except pd.errors.EmptyDataError:
+            return pd.DataFrame()
+    return pd.DataFrame()
+
+
+# ==========================================================
+# 🎨 PRINT HEADER STYLE — P2 "Print Header Text Customizer" ke liye
+# Har header line ka Font Size (px) aur Colour yahin se control hota hai.
+# Neeche ke DEFAULT wahi hain jo pehle CSS me fixed the (look pehle jaisa hi rahega).
+# ==========================================================
+PRINT_HEADER_LINES = [
+    # (key,   css_class,       label,                 default_px, default_colour, extra_css)
+    ("l1",   "h-line-1",    "1. कॉलेज का नाम",       18, "#E82D0A", "font-weight: bold; margin-bottom: 5px;"),
+    ("ugpg", "h-line-ugpg", "2. UG / PG",             18, "#A97A25", "font-weight: bold; margin-bottom: 5px; letter-spacing: 0.3px;"),
+    ("l2",   "h-line-2",    "3. रिपोर्ट का टाइटल",    18, "#333333", "font-weight: bold; margin-bottom: 5px;"),
+    ("l3",   "h-line-3",    "4. Session / Subject",   16, "#555555", "font-style: italic;"),
+    ("l4",   "h-line-4",    "5. Filter Value",        16, "#0F2A4A", "font-style: italic; margin-top: 3px;"),
+]
+PRINT_HEADER_MIN_PX = 8
+PRINT_HEADER_MAX_PX = 60
+
+
+def _hdr_style_key(line_key, field):
+    return f"p2_hdr_style_{line_key}_{field}"
+
+
+def get_print_header_styles():
+    """Har header line ka (font_px, colour) session_state se padhta hai; na mile ya galat ho to default."""
+    styles = {}
+    for key, _cls, _label, d_px, d_color, _extra in PRINT_HEADER_LINES:
+        try:
+            px = int(st.session_state.get(_hdr_style_key(key, "size"), d_px))
+        except (TypeError, ValueError):
+            px = d_px
+        px = max(PRINT_HEADER_MIN_PX, min(px, PRINT_HEADER_MAX_PX))
+        color = str(st.session_state.get(_hdr_style_key(key, "color"), d_color))
+        if not re.fullmatch(r"#[0-9A-Fa-f]{6}", color):
+            color = d_color
+        styles[key] = (px, color)
+    return styles
+
+
+def build_print_header_css():
+    """Print HTML ke <style> me lagane ke liye .h-line-* ki CSS string banata hai."""
+    styles = get_print_header_styles()
+    css = []
+    for key, css_class, _label, _d_px, _d_color, extra in PRINT_HEADER_LINES:
+        px, color = styles[key]
+        css.append(f".{css_class} {{ font-size: {px}px; color: {color}; {extra} }}")
+    return "\n".join(css)
+
+
+def render_print_header_style_controls():
+    """Text boxes ke neeche har line ke liye Font Size + Colour ke controls dikhata hai.
+    🆕 Ab isme do naye cheezein hain:
+    1. 🔒 Lock/Unlock Button — jab Lock ho, to koi bhi galti se Font Size/Colour badal
+       nahi sakta (sabhi number_input/color_picker/reset button disable ho jaate hain).
+    2. 👁️ Live Preview — screen par turant dikha deta hai ki chuna hua Size/Colour print
+       me kaisa dikhega, taaki bina print kiye hi confirm ho jaaye ki setting kaam kar rahi hai."""
+    if "p2_hdr_style_locked" not in st.session_state:
+        st.session_state.p2_hdr_style_locked = False
+
+    def _reset_header_styles():
+        for _k, *_rest in PRINT_HEADER_LINES:
+            st.session_state.pop(_hdr_style_key(_k, "size"), None)
+            st.session_state.pop(_hdr_style_key(_k, "color"), None)
+
+    lock_col1, lock_col2 = st.columns([5, 2])
+    with lock_col1:
+        st.markdown("**🎨 हर हेडर लाइन का Font Size (px) और Colour**")
+    with lock_col2:
+        is_locked_now = st.session_state.p2_hdr_style_locked
+        lock_btn_label = "🔒 Locked — खोलने हेतु क्लिक करें" if is_locked_now else "🔓 Unlocked — लॉक हेतु क्लिक करें"
+        if st.button(lock_btn_label, key="p2_hdr_style_lock_toggle_btn", use_container_width=True,
+                     type="secondary" if is_locked_now else "primary"):
+            st.session_state.p2_hdr_style_locked = not is_locked_now
+            st.rerun()
+
+    is_locked = st.session_state.p2_hdr_style_locked
+    if is_locked:
+        st.caption("🔒 **सेटिंग्स लॉक हैं** — गलती से Font Size/Colour नहीं बदल सकते। बदलने के लिए पहले ऊपर वाला बटन दबाकर Unlock करें।")
+
+    cols = st.columns(len(PRINT_HEADER_LINES))
+    for col, (key, css_class, label, d_px, d_color, extra) in zip(cols, PRINT_HEADER_LINES):
+        with col:
+            st.number_input(f"{label} — Font Size (px)", min_value=PRINT_HEADER_MIN_PX,
+                            max_value=PRINT_HEADER_MAX_PX, value=d_px, step=1,
+                            key=_hdr_style_key(key, "size"), disabled=is_locked)
+            st.color_picker(f"{label} — Colour", value=d_color, key=_hdr_style_key(key, "color"),
+                             disabled=is_locked)
+
+    # 👁️ Live Preview: yahi par turant dikha do ki Print me yeh size/colour kaisa dikhega —
+    # print kiye bina hi turant confirm ho jaayega ki setting effect kar rahi hai.
+    st.markdown("**👁️ Live Preview (यह असली Print जैसा ही दिखेगा):**")
+    current_styles = get_print_header_styles()
+    preview_html = ('<div style="border:1px dashed #C9973F; border-radius:6px; padding:10px 14px; '
+                     'background:#fff; text-align:center;">')
+    for key, css_class, label, d_px, d_color, extra in PRINT_HEADER_LINES:
+        px, color = current_styles[key]
+        preview_html += f'<div style="font-size:{px}px; color:{color}; {extra}">{label} — नमूना टेक्स्ट (Sample)</div>'
+    preview_html += "</div>"
+    st.markdown(preview_html, unsafe_allow_html=True)
+
+    st.button("↩️ Font Size / Colour Default पर वापस", key="p2_hdr_style_reset_btn",
+              on_click=_reset_header_styles, disabled=is_locked)
+
+
+# डेटा स्टोरेज फ़ाइलों के पाथ और नाम परिभाषा
+DB_FILE = "shared_student_database.csv"
+STAGE_FILE = "merge_stage_database.csv"
+CRED_FILE = "user_credentials_v15.json"
+MAP_FILE = "column_mapping_schema.json"
+# 🔤 Print table Font Family options (quotes ke bina, taaki inline style me safe rahe)
+PRINT_FONT_FAMILIES = {
+    "Arial (Default)": "Arial, sans-serif",
+    "Times New Roman": "Times New Roman, Times, serif",
+    "Calibri": "Calibri, Arial, sans-serif",
+    "Verdana": "Verdana, Geneva, sans-serif",
+    "Tahoma": "Tahoma, Geneva, sans-serif",
+    "Mangal (हिंदी)": "Mangal, Noto Sans Devanagari, Nirmala UI, Arial, sans-serif",
+    "Courier New": "Courier New, monospace",
+}
+
+PANEL_NAME_FILE = "panel_names_schema.json"
+TWIN_MAP_FILE = "twin_column_mapping_schema.json"
+
+# 🔒 P11: PERMANENT FIXED COLUMN MAPPINGS (हमेशा सक्रिय रहेंगी, चाहे JSON फ़ाइल रीसेट/डिलीट क्यों न हो जाए)
+# 🟢 इसमें बदलाव किए बिना ये 2 मैपिंग हर बार ऐप स्टार्ट होने पर अपने आप लागू (enforce) हो जाएँगी:
+#    1. Application Number  ↔  Admission Application Number
+#    2. Payment Date        ↔  Admission Date
+PERMANENT_TWIN_MAPPINGS = {
+    "Application Number": "Admission Application Number",
+    "Payment Date": "Admission Date"
+}
+
+# 🙈 P15: सिर्फ़ P15 की Master Grid से छुपाई जाने वाली कॉलम्स (permanent, code-level hide)
+# 🟢 ध्यान दें: ये सिर्फ P15 की लिस्ट/ग्रिड से hide होती हैं — असली डेटा, P1 फॉर्म, और
+# P11 वाला Twin-Sync इंजन (जो इन्हीं कॉलम्स को "Admission Application Number" /
+# "Admission Date" से सिंक करता है) पूरी तरह सुरक्षित और सामान्य रूप से काम करता रहेगा।
+P15_HIDDEN_GRID_COLUMNS = ["Application Number", "Payment Date"]
+PRE_LOGIN_CONFIG_FILE = "pre_login_view_config.json"
+DYNAMIC_LISTS_FILE = "p1_dynamic_lists_schema.json"
+
+# 🟢 ADD THIS MISSING LINE HERE:
+NOTICE_FILE = "notice_board_schema.json" 
+
+# 🟢 P12 SYLLABUS MANAGER: subject-wise syllabus (file ya link) yahin store hoga
+SYLLABUS_FILE = "subject_syllabus_schema.json"
+SYLLABUS_UPLOAD_DIR = "syllabus_uploads"
+# 🟢 Syllabus ke liye Year options — app me baaki jagah (P7/P10 etc.) jo standard Year
+# labels use hote hain (1st Year, 2nd Year...) wahi yahan bhi use kar rahe hain, taaki
+# poori app me Year ka matlab hamesha ek jaisa rahe.
+SYLLABUS_YEAR_OPTIONS = ["1st Year", "2nd Year", "3rd Year", "4th Year", "5th Year", "6th Year"]
+# 🟢 नया: PG (Post-Graduate) जैसे कोर्सेज़ के लिए Semester-wise Syllabus विकल्प — जैसे 2 Year का
+# PG कोर्स हो to 4 Semester (1st Sem. से 4th Sem.) बनते हैं। P10 पैनल में जो Semester labels
+# already इस्तेमाल होते हैं, वही यहाँ भी इस्तेमाल कर रहे हैं ताकि पूरी app में नाम एक जैसे रहें।
+SYLLABUS_SEM_OPTIONS = [
+    "1st Sem.", "2nd Sem.", "3rd Sem.", "4th Sem.", "5th Sem.", "6th Sem.",
+    "7th Sem.", "8th Sem.", "9th Sem.", "10th Sem.", "11th Sem.", "12th Sem."
+]
+
+# डिफ़ॉल्ट कॉन्फ़िगरेशन बैकअप डिक्शनरी
+DEFAULT_PRE_LOGIN_CONFIG = {
+    "show_header_text": True,
+    "header_mantra": "ॐ श्री गुरवे नमः",
+    "system_title": "Permanent Shared Live Database System",
+    "header_mantra_font_size": 24,   # 🟢 Mantra line ka font size (px)
+    "header_title_font_size": 32,    # 🟢 Main title line ka font size (px)
+    "notice_board_border_color": "#FF5733",
+    "notice_board_bg_color": "#f9f9f9",
+    "logo_width": 110,
+    "logo_height": 110,
+    "logo_fit_mode": "contain"
+}
+
+DEFAULT_DYNAMIC_LISTS = {
+    "file_types": [
+        "admission file", "admission fee file", "unique id file", 
+        "roll no file", "enrollment file", "promotion file", "result file"
+    ],
+    "academic_years": [str(year) for year in range(2014, 2027)],
+    "academic_sessions": [f"{year}-{str(year+1)[2:]}" for year in range(2014, 2027)]
+}
+
+DEFAULT_NOTICE = (
+    "1. यह एक पूर्णतः सुरक्षित, लाइव क्लाउड स्टूडेंट डेटाबेस मैनेजमेंट सिस्टम है।\n"
+    "2. डेटा प्रविष्टि, सुधार, स्कॉलरशिप वेरिफिकेशन या परीक्षा परिणाम अपडेट करने के लिए अधिकृत यूजर क्रेडेंशियल्स का उपयोग करें।\n"
+    "3. बिना लॉगिन के डेटाबेस तक पहुँच पूर्णतः प्रतिबंधित है। किसी भी समस्या के लिए सुपर-एडमिन से संपर्क करें।"
+)
+
+DEFAULT_CREDENTIALS = {
+    "admin": {"password": "admin15master", "role": "full_admin", "label": "👑 Super Admin (All 5 Panels Control)"},
+    "p2_admission": {"password": "adm2123", "role": "p2_role", "label": "🎓 P2: Admission Control Manager"},
+    "p7_cce": {"password": "cce7123", "role": "p7_role", "label": "🖨️ P7: CCE panel & Foil Sheet Generator"},
+}
+
+DEFAULT_PANELS = {
+    "P1": "Entry Panel", "P2": "Upload Form Panel", "P3": "Data Panel", "P4": "Attendance List", "P5": "Paper Design",
+    "P6": "Marks Panel", "P7": "Result Panel", "P8": "Panel admin"
+}
+
+# 🎨 Panel design metadata (icon + chhota description) — sidebar aur panel banner me dikhta hai
+PANEL_META = {
+    "P1": ("📝", "Admission form ki entry yahan bharein"),
+    "P2": ("📷", "Form ki photo upload karke entry banayein"),
+    "P3": ("📊", "Saari admission entries — Excel view, edit aur download"),
+    "P4": ("📋", "Attendance list — A4 me print, signature column ke saath"),
+    "P5": ("📝", "Paper design — har student ke liye alag question order, A4 ek side me print"),
+    "P6": ("🧮", "Marks ki entry aur management"),
+    "P7": ("🏆", "Result aur marksheet"),
+    "P8": ("🛠️", "Super-Admin control — branding, panels, master database"),
+}
+def panel_icon(pid): return PANEL_META.get(pid, ("📂", ""))[0]
+def panel_desc(pid): return PANEL_META.get(pid, ("📂", ""))[1]
+
+DEFAULT_COLUMNS = [
+    "Admission Year", "Admission Session", "Eligibility Name", "Admission Application Number",
+    "Admission Date", "Unique ID", "Roll No.", "Application Enrollment No.",
+    "Enrollment No.", "Student Name", "Father Name", "Mother Name", "Date of Birth",
+    "Category", "Subject Code", "Subject", "Duration", "Mobile Number", "Email ID", "Address", "Status",
+    "Current Year", "Application Number", "Student Abc Id", "Gender", "Admission Category", "Degree",
+    "Branch", "Minor Subjects", "Vocational Subjects", "MDC Subjects", "PW/Ap/CE Subjects",
+    "Admssion & Enrollment Fees", "Scholarship Name", "Payment Date", "Target Panel Visibility",
+    "CCE Marks Obtained", "CCE Attendance Status", "Promotion Status", "Marks Obtained", "Result Status", "Exam Remarks",
+    "Document Submit Status", "CCE-I", "CCE-II", "CCE-III", "CCE Total"
+]
+
+# ==========================================================
+# 📁 स्टेप 2: डेटा सहेजने और लोड करने वाले कोर फंक्शन्स
+# ==========================================================
+
+# 🟢 नया यूटिलिटी फंक्शन: Student Name / Father Name / Mother Name जैसे नाम वाले
+# कॉलम्स को हमेशा "Riya Sharma" जैसे Proper Case (हर शब्द का पहला अक्षर Capital) में
+# दिखाने के लिए। यह load_live_data और load_stage_data दोनों में लगाया गया है, इसलिए
+# चाहे कोई भी बड़े/छोटे अक्षरों में डेटा अपलोड/एंटर करे, हर पैनल में (स्क्रीन पर देखने से
+# लेकर प्रिंट तक) यह हमेशा Proper Case में ही दिखेगा — क्योंकि सभी पैनल इसी live_db से डेटा लेते हैं।
+NAME_CASE_COLUMNS = ["Student Name", "Father Name", "Mother Name"]
+
+def to_proper_name_case(name_val):
+    s = str(name_val).strip()
+    if not s or s.lower() == "nan":
+        return s
+    return " ".join(word.capitalize() for word in s.split(" "))
+
+def apply_name_proper_case(df):
+    for name_col in NAME_CASE_COLUMNS:
+        if name_col in df.columns:
+            df[name_col] = df[name_col].apply(to_proper_name_case)
+    return df
+
+# 🆕 P2 Matrix Filter (Box 2): "Eligibility Name" column ke text se pehchanta hai
+# ki record Under Graduate hai ya Post Graduate.
+# - "After 12th / HSC / 10+2 / XII" jaisa likha ho (B.A., B.Com., B.Sc. jaisi degree
+#   ke liye eligibility) → Under Graduate
+# - "After Graduation" jaisa likha ho (M.A., M.Com., M.Sc. jaisi degree ke liye
+#   eligibility) → Post Graduate
+def classify_ug_pg(eligibility_val):
+    s = str(eligibility_val).strip().upper()
+    if not s or s == "NAN":
+        return ""
+    if "UNDER GRADUATE" in s or "UNDERGRADUATE" in s:
+        return "Under Graduate"
+    if "POST GRADUATE" in s or "POSTGRADUATE" in s:
+        return "Post Graduate"
+    if "12TH" in s or "HSC" in s or "10+2" in s or "XII" in s or "INTERMEDIATE" in s:
+        return "Under Graduate"
+    if "GRADUATION" in s or "GRADUATE" in s:
+        return "Post Graduate"
+    return "Other"
+
+def load_pre_login_config():
+    return _load_pre_login_config_cached()
+
+@st.cache_data(show_spinner=False)
+def _load_pre_login_config_cached():
+    if os.path.exists(PRE_LOGIN_CONFIG_FILE):
+        try:
+            with open(PRE_LOGIN_CONFIG_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict): return data
+        except: return DEFAULT_PRE_LOGIN_CONFIG.copy()
+    return DEFAULT_PRE_LOGIN_CONFIG.copy()
+
+def save_pre_login_config(config_dict):
+    with open(PRE_LOGIN_CONFIG_FILE, "w", encoding="utf-8") as f:
+        json.dump(config_dict, f, ensure_ascii=False, indent=4)
+    _load_pre_login_config_cached.clear()
+
+# 🟢 P12 SYLLABUS MANAGER: har Subject + Year ke combination ke liye File-upload YA
+# Link — dono me se koi bhi ek tarika chuna ja sakta hai. Data yahan nested format me
+# save hota hai: { Subject: { Year: {"type","value","file_name"} } }
+def load_syllabus_data():
+    return _load_syllabus_data_cached()
+
+@st.cache_data(show_spinner=False)
+def _load_syllabus_data_cached():
+    if os.path.exists(SYLLABUS_FILE):
+        try:
+            with open(SYLLABUS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict): return data
+        except: return {}
+    return {}
+
+def save_syllabus_data(data_dict):
+    with open(SYLLABUS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data_dict, f, ensure_ascii=False, indent=4)
+    _load_syllabus_data_cached.clear()
+
+# 🟢 FIX: Ab har Subject ke liye utne hi Years dikhenge jitni uski asli "Duration"
+# (jaise 3 saal ka course ho to sirf 1st/2nd/3rd Year hi dikhega, 4th/5th/6th nahi) —
+# Duration wahi column hai jo already "Current Year" auto-calculate karne me use hoti hai.
+def get_subject_syllabus_year_count(subject_name, df):
+    try:
+        if "Duration" not in df.columns or "Subject" not in df.columns:
+            return len(SYLLABUS_YEAR_OPTIONS)
+        sub_rows = df[df["Subject"].astype(str).str.strip() == str(subject_name).strip()]
+        durations = pd.to_numeric(sub_rows["Duration"], errors="coerce").dropna()
+        if durations.empty:
+            return len(SYLLABUS_YEAR_OPTIONS)
+        # Us Subject ke jitne bhi students hain, unme sabse zyada baar aaya Duration
+        # lete hain — taaki kisi ek galat/typo entry se poori list na bigde
+        mode_vals = durations.mode()
+        chosen = int(mode_vals.iloc[0]) if not mode_vals.empty else int(durations.iloc[0])
+        chosen = max(1, chosen)
+        return min(chosen, len(SYLLABUS_YEAR_OPTIONS))
+    except Exception:
+        return len(SYLLABUS_YEAR_OPTIONS)
+
+def load_dynamic_lists():
+    return _load_dynamic_lists_cached()
+
+@st.cache_data(show_spinner=False)
+def _load_dynamic_lists_cached():
+    if os.path.exists(DYNAMIC_LISTS_FILE):
+        try:
+            with open(DYNAMIC_LISTS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and "file_types" in data and "academic_years" in data and "academic_sessions" in data:
+                    return data
+        except: return DEFAULT_DYNAMIC_LISTS.copy()
+    return DEFAULT_DYNAMIC_LISTS.copy()
+
+def save_dynamic_lists(lists_dict):
+    with open(DYNAMIC_LISTS_FILE, "w", encoding="utf-8") as f:
+        json.dump(lists_dict, f, ensure_ascii=False, indent=4)
+    _load_dynamic_lists_cached.clear()
+
+@st.cache_data(show_spinner=False)
+def load_credentials():
+    if os.path.exists(CRED_FILE):
+        try:
+            with open(CRED_FILE, "r") as f: return json.load(f)
+        except: return DEFAULT_CREDENTIALS.copy()
+    else:
+        with open(CRED_FILE, "w") as f: json.dump(DEFAULT_CREDENTIALS, f)
+        return DEFAULT_CREDENTIALS.copy()
+
+def load_panel_names():
+    return _load_panel_names_cached()
+
+@st.cache_data(show_spinner=False)
+def _load_panel_names_cached():
+    if os.path.exists(PANEL_NAME_FILE):
+        try:
+            with open(PANEL_NAME_FILE, "r", encoding="utf-8") as f: _pn = json.load(f)
+            # purani numbering -> nayi: P13->P6, P14->P7, P15->P8 (purane P6-P12 ke naam ignore)
+            if any(_k in _pn for _k in ("P13", "P14", "P15")):
+                _pn = {**{k: v for k, v in _pn.items() if k in ("P1", "P2", "P3", "P4", "P5")},
+                       **{_n: _pn[_o] for _o, _n in (("P13", "P6"), ("P14", "P7"), ("P15", "P8")) if _o in _pn}}
+            # purane default naam (jo kabhi rename nahi hue) naye default naam se badal do
+            for _pk, _olds in (("P1", ("Panel 1", "Entry panel")), ("P2", ("Admission panel", "Upload form panel", "Upload form Panel")), ("P3", ("Panel 3", "List for data")), ("P6", ("Panel 13", "Panel 6")), ("P7", ("Panel 14", "Panel 7")), ("P4", ("Panel 4",)), ("P5", ("Panel 5",))):
+                if _pn.get(_pk) in _olds:
+                    _pn[_pk] = DEFAULT_PANELS[_pk]
+            # sirf P1-P8 rakho
+            return {_k: _pn.get(_k, _v) for _k, _v in DEFAULT_PANELS.items()}
+        except: return DEFAULT_PANELS.copy()
+    return DEFAULT_PANELS.copy()
+
+def save_panel_names(panel_dict):
+    with open(PANEL_NAME_FILE, "w", encoding="utf-8") as f:
+        json.dump(panel_dict, f, ensure_ascii=False, indent=4)
+    _load_panel_names_cached.clear()
+
+@st.cache_data(show_spinner=False)
+def load_column_mappings():
+    if os.path.exists(MAP_FILE):
+        try:
+            with open(MAP_FILE, "r", encoding="utf-8") as f: return json.load(f)
+        except: return {}
+    return {}
+
+def load_notice_board():
+    return _load_notice_board_cached()
+
+@st.cache_data(show_spinner=False)
+def _load_notice_board_cached():
+    if os.path.exists(NOTICE_FILE):
+        try:
+            with open(NOTICE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data.get("notice_text", DEFAULT_NOTICE)
+        except: return DEFAULT_NOTICE
+    return DEFAULT_NOTICE
+
+def save_notice_board(text):
+    with open(NOTICE_FILE, "w", encoding="utf-8") as f:
+        json.dump({"notice_text": text}, f, ensure_ascii=False, indent=4)
+    _load_notice_board_cached.clear()
+
+# 🟢 NOTICE BOARD LINK FEATURE:
+# Agar Notice me admin koi link (http://..., https://..., ya www....) type karta hai,
+# to use is function se pehle HTML-escape karke, phir us link ko clickable <a> tag me
+# badal dete hain — jisse user Notice Board par us link par touch/click karke seedhe
+# us page par pahunch jaaye (naya tab me khulega, taaki Notice Board wala tab band na ho).
+_NOTICE_URL_PATTERN = _re_notice_link.compile(
+    r'((?:https?://|www\.)[^\s<>\"\']+)', _re_notice_link.IGNORECASE
+)
+
+def linkify_notice_line(line_text):
+    """Ek line ke andar jitne bhi URL (http/https/www) mile, unhe safe clickable <a> tag me convert karta hai.
+    Baaki normal text HTML-escape karke as-is rakha jaata hai (taaki koi bhi galti se HTML/script
+    likh de to bhi wo tootn na paaye)."""
+    escaped = _html_escape_lib.escape(line_text)
+
+    def _make_link(match):
+        raw_url = match.group(1)
+        # Trailing punctuation (., ,, ), आदि) ko link ke bahar rakho taaki link kharab na ho
+        trailing = ""
+        while raw_url and raw_url[-1] in ".,);:!?\u0964":
+            trailing = raw_url[-1] + trailing
+            raw_url = raw_url[:-1]
+        href = raw_url if raw_url.lower().startswith("http") else "https://" + raw_url
+        return (
+            f'<a href="{href}" target="_blank" rel="noopener noreferrer" '
+            f'style="color:#0F2A4A; text-decoration:underline; font-weight:600;">{raw_url}</a>{trailing}'
+        )
+
+    return _NOTICE_URL_PATTERN.sub(_make_link, escaped)
+
+# 🆕 P11 डायनेमिक कॉलम मैपिंग लोडर फंक्शन
+def load_twin_mappings():
+    return _load_twin_mappings_cached()
+
+@st.cache_data(show_spinner=False)
+def _load_twin_mappings_cached():
+    # 🔒 पहले सेव्ड JSON फ़ाइल से मैपिंग्स उठाओ (अगर मौजूद हो)
+    if os.path.exists(TWIN_MAP_FILE):
+        try:
+            with open(TWIN_MAP_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+        except:
+            loaded = {}
+    else:
+        loaded = {}
+
+    # 🔒 PERMANENT FIX: चाहे JSON फ़ाइल खाली हो, डिलीट हो जाए या corrupt हो जाए,
+    # ये 2 डिफ़ॉल्ट मैपिंग हमेशा जबरदस्ती (force) लागू रहेंगी — इन्हें कभी भी
+    # ओवरराइट/डिलीट नहीं किया जा सकता, ताकि सिस्टम रीस्टार्ट/रीडिप्लॉय के बाद भी
+    # यह कनेक्शन हमेशा जुड़ा हुआ मिले।
+    merged = dict(loaded)
+    merged.update(PERMANENT_TWIN_MAPPINGS)
+    return merged
+
+# 🆕 P11 डायनेमिक कॉलम मैपिंग सेवर फंक्शन
+def save_twin_mappings(mapping_dict):
+    with open(TWIN_MAP_FILE, "w", encoding="utf-8") as f:
+        json.dump(mapping_dict, f, ensure_ascii=False, indent=4)
+    _load_twin_mappings_cached.clear()
+
+def load_live_data():
+    try:
+        st.session_state.pop("_live_db_load_error", None)
+        return _load_live_data_cached().copy()
+    except Exception as _ld_err:
+        # 🛟 Pehle yahan error chup-chaap "khali list" ban jata tha — ab asli wajah yaad rakhi jati hai
+        st.session_state["_live_db_load_error"] = f"{type(_ld_err).__name__}: {_ld_err}"
+        return pd.DataFrame(columns=DEFAULT_COLUMNS)
+
+@st.cache_data(show_spinner=False)
+def _load_live_data_cached():
+    if not os.path.exists(DB_FILE) or os.path.getsize(DB_FILE) == 0:
+        df_empty = pd.DataFrame(columns=DEFAULT_COLUMNS)
+        df_empty.to_csv(DB_FILE, index=False)
+        return df_empty
+    try:
+        df = pd.read_csv(DB_FILE, dtype=str)
+        # 🧹 Purane test-version ke bache hue columns ("Sent To P15" / "P21 Saved") database se hamesha ke liye hatao
+        _stale_cols = [c for c in ("Sent To P15", "P21 Saved") if c in df.columns]
+        if _stale_cols:
+            df = df.drop(columns=_stale_cols)
+            df.to_csv(DB_FILE, index=False)
+        for col in DEFAULT_COLUMNS:
+            if col not in df.columns: df[col] = ""
+        df = df.fillna("").reset_index(drop=True)
+        df = apply_name_proper_case(df)
+        
+        # 🔄 P11 डायनेमिक लोड-टाइम सिंक इंजन (Twin Sync)
+        twin_maps = load_twin_mappings()
+        for source_col, target_col in twin_maps.items():
+            if source_col in df.columns and target_col in df.columns:
+                # दोनों तरफ से डेटा अलाइन करें ताकि किसी भी पैनल को खाली डेटा न दिखे
+                mask1 = (df[source_col].astype(str).str.strip() != "") & (df[target_col].astype(str).str.strip() == "")
+                df.loc[mask1, target_col] = df.loc[mask1, source_col]
+                
+                mask2 = (df[target_col].astype(str).str.strip() != "") & (df[source_col].astype(str).str.strip() == "")
+                df.loc[mask2, source_col] = df.loc[mask2, target_col]
+        return df
+    except Exception:
+        raise  # fail hua (khali) result cache me na chipke; load_live_data() isse dikhayega
+
+def save_live_data(df_to_save):
+    if df_to_save.empty:
+        df_to_save.fillna("").astype(str).to_csv(DB_FILE, index=False)
+        _load_live_data_cached.clear()
+        return
+
+    df_temp = df_to_save.copy()
+    
+    # 🔄 P11 डायनेमिक सेव-टाइम सिंक इंजन (Twin Sync)
+    twin_maps = load_twin_mappings()
+    for source_col, target_col in twin_maps.items():
+        if source_col in df_temp.columns and target_col in df_temp.columns:
+            # ⚡ पहले हर row पर iterrows() loop चलता था (धीमा); अब वही नियम पूरे कॉलम पर एक साथ
+            _s = df_temp[source_col].astype(str).str.strip()
+            _t = df_temp[target_col].astype(str).str.strip()
+            _m_tgt = (_s != "") & (_s != _t)      # source भरा है और target खाली/अलग -> target = source
+            _m_src = (_t != "") & (_s == "")      # source खाली, target भरा -> source = target
+            df_temp.loc[_m_tgt, target_col] = _s[_m_tgt]
+            df_temp.loc[_m_src, source_col] = _t[_m_src]
+
+    # 🛑 नो न्यू कॉलम पॉलिसी: केवल ओरिजिनल DEFAULT_COLUMNS ही सीएसवी फ़ाइल में सेव होंगे
+    final_cols_to_save = [col for col in DEFAULT_COLUMNS if col in df_temp.columns]
+    df_temp[final_cols_to_save].fillna("").astype(str).to_csv(DB_FILE, index=False)
+    _load_live_data_cached.clear()
+
+def load_stage_data():
+    return _load_stage_data_cached().copy()
+
+@st.cache_data(show_spinner=False)
+def _load_stage_data_cached():
+    if not os.path.exists(STAGE_FILE) or os.path.getsize(STAGE_FILE) == 0:
+        return pd.DataFrame(columns=DEFAULT_COLUMNS + ["Uploaded File Name"])
+    try:
+        df = pd.read_csv(STAGE_FILE, dtype=str)
+        df = df.fillna("").reset_index(drop=True)
+        df = apply_name_proper_case(df)
+
+        # 🟢 सेफ्टी-नेट फिक्स: पुराने मैनुअल एंट्री बग की वजह से कुछ पेंडिंग रिकॉर्ड्स में
+        # "Date Of Birth" / "Email" / "Enrollment No" जैसे गलत-नाम वाले कॉलम बन गए होंगे।
+        # यहाँ उनका डेटा सही स्कीमा कॉलम ("Date of Birth" / "Email ID" / "Enrollment No.") में
+        # कॉपी करके गलत कॉलम हटा दिया जाता है, ताकि कोई डेटा गुम न हो।
+        legacy_fix_map = {"Date Of Birth": "Date of Birth", "Email": "Email ID", "Enrollment No": "Enrollment No."}
+        for bad_col, good_col in legacy_fix_map.items():
+            if bad_col in df.columns:
+                if good_col not in df.columns:
+                    df[good_col] = ""
+                mask = (df[good_col].astype(str).str.strip() == "") & (df[bad_col].astype(str).str.strip() != "")
+                df.loc[mask, good_col] = df.loc[mask, bad_col]
+                df = df.drop(columns=[bad_col])
+
+        return df.reset_index(drop=True)
+    except:
+        return pd.DataFrame(columns=DEFAULT_COLUMNS + ["Uploaded File Name"])
+
+def save_stage_data(df_to_save):
+    df_to_save.fillna("").astype(str).to_csv(STAGE_FILE, index=False)
+    _load_stage_data_cached.clear()
+
+# ==========================================================
+# 🗂️ CCE MARKS DATABASE (SUBJECT / PAPER-WISE)
+# Ek course me kai subjects (papers) hote hain aur har subject ke apne CCE-I, CCE-II, CCE-III hote hain.
+# Pehle marks student ki ek hi row (CCE-I/II/III columns) me jaate the, isliye naye subject ka save
+# purane subject ke marks ko overwrite kar deta tha. Ab marks is alag file me
+#   (Application Number + Semester/Year + Subject/Paper)  ke hisab se alag-alag row me save hote hain.
+# Master Database (shared_student_database.csv) ka koi column/row yahan se nahi badalta.
+# ==========================================================
+CCE_MARKS_FILE = "cce_marks_database.csv"
+CCE_MARKS_COLS = ["Application Number", "Student Name", "Roll No.", "Semester/Year",
+                  "Paper/Subject", "CCE-I", "CCE-II", "CCE-III", "CCE Total", "Updated At", "Session", "Examination"]
+
+def _cce_mark_fmt(v):
+    """CCE marks (In Figure): 'A'/'ab' => 'AB'; decimal => round half-up (7.5=>08, 9.5=>10, 10.5=>11); ek digit => do digit (9=>09)."""
+    v = " ".join(str(v).split())
+    if v.lower() in ("nan", "none"):
+        return ""
+    if re.fullmatch(r"(?i)a(b)?", v):
+        return "AB"
+    if re.fullmatch(r"[0-9]+(\.[0-9]+)?", v):
+        from decimal import Decimal, ROUND_HALF_UP
+        return f"{int(Decimal(v).quantize(Decimal(1), rounding=ROUND_HALF_UP)):02d}"
+    return v
+
+def _cce_norm_paper(p):
+    return " ".join(str(p).split()).upper()
+
+def _cce_key(app, scope, paper):
+    return (str(app).strip(), str(scope).strip().upper(), _cce_norm_paper(paper))
+
+def cce_marks_load():
+    """Subject-wise CCE marks file ko DataFrame (sab text) me padhta hai."""
+    if not os.path.exists(CCE_MARKS_FILE) or os.path.getsize(CCE_MARKS_FILE) == 0:
+        return pd.DataFrame(columns=CCE_MARKS_COLS)
+    try:
+        df = pd.read_csv(CCE_MARKS_FILE, dtype=str).fillna("")
+    except Exception:
+        return pd.DataFrame(columns=CCE_MARKS_COLS)
+    for c in CCE_MARKS_COLS:
+        if c not in df.columns:
+            df[c] = ""
+    return df[CCE_MARKS_COLS].copy()
+
+def cce_marks_index(df):
+    """{(app, scope, paper): [CCE-I, CCE-II, CCE-III]} — foil me marks bharne ke liye tez lookup."""
+    idx = {}
+    for _r in df.to_dict(orient="records"):
+        idx[_cce_key(_r["Application Number"], _r["Semester/Year"], _r["Paper/Subject"])] = [
+            str(_r["CCE-I"]).strip(), str(_r["CCE-II"]).strip(), str(_r["CCE-III"]).strip()]
+    return idx
+
+def cce_marks_wide_columns(app_series):
+    """app_series (index = master rows, value = Application Number) -> DataFrame (same index) jisme
+    har Subject [Semester] ke liye 'CCE-I | CCE-II | CCE-III | Total' columns hote hain (sirf dikhane ke liye)."""
+    store = cce_marks_load()
+    out = pd.DataFrame(index=app_series.index)
+    if store.empty:
+        return out
+    apps = app_series.fillna("").astype(str).str.strip()
+    store = store.copy()
+    store["_app"] = store["Application Number"].astype(str).str.strip()
+    groups = store[["Semester/Year", "Paper/Subject"]].drop_duplicates().copy()
+    groups["_pk"] = groups["Paper/Subject"].map(_cce_norm_paper)
+    groups["_sk"] = groups["Semester/Year"].astype(str).str.upper()
+    groups = groups.drop_duplicates(["_sk", "_pk"]).sort_values(["_sk", "_pk"])
+    for _, g in groups.iterrows():
+        sub = store[(store["Semester/Year"].astype(str).str.upper() == g["_sk"]) &
+                    (store["Paper/Subject"].map(_cce_norm_paper) == g["_pk"])]
+        sub = sub.drop_duplicates("_app", keep="last").set_index("_app")
+        label = f"{g['Paper/Subject']} [{g['Semester/Year']}]"
+        for src_c, shown in (("CCE-I", "CCE-I"), ("CCE-II", "CCE-II"), ("CCE-III", "CCE-III"), ("CCE Total", "Total")):
+            out[f"{label} | {shown}"] = apps.map(sub[src_c]).fillna("")
+    return out
+
+def cce_marks_save(updates, roster=None):
+    """updates: list of dict(app, name, roll, scope, paper, vals[3], total).
+    Same (student + semester + subject) ki row update hoti hai, nahi hai to nayi judti hai;
+    teeno marks khali ho to wo row hata di jaati hai. Dusre subjects ki rows bilkul nahi chhuti."""
+    df = cce_marks_load()
+    rows = {}
+    for _r in df.to_dict(orient="records"):
+        rows[_cce_key(_r["Application Number"], _r["Semester/Year"], _r["Paper/Subject"])] = _r
+    _sess_default = str(st.session_state.get("p7_session_pick", "") or "").strip()
+    stamp = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
+    for u in updates:
+        k = _cce_key(u["app"], u["scope"], u["paper"])
+        if all(v == "" for v in u["vals"]):
+            rows.pop(k, None)
+            continue
+        rows[k] = {
+            "Application Number": str(u["app"]).strip(), "Student Name": u["name"], "Roll No.": u["roll"],
+            "Semester/Year": str(u["scope"]).strip(), "Paper/Subject": " ".join(str(u["paper"]).split()),
+            "CCE-I": u["vals"][0], "CCE-II": u["vals"][1], "CCE-III": u["vals"][2],
+            "CCE Total": u["total"], "Updated At": stamp,
+            "Session": str(u.get("session") or _sess_default).strip(),
+            "Examination": " ".join(str(u.get("exam") or "").split()),
+        }
+    out = pd.DataFrame(list(rows.values()), columns=CCE_MARKS_COLS) if rows else pd.DataFrame(columns=CCE_MARKS_COLS)
+    tmp = CCE_MARKS_FILE + ".tmp"
+    out.fillna("").astype(str).to_csv(tmp, index=False)
+    os.replace(tmp, CCE_MARKS_FILE)      # beech me band hone par bhi puri file kharab nahi hogi
+    # 📋 Foil ki poori student list (marks wale + khali) yaad rakho, taaki backup bilkul foil jaisa dikhe
+    try:
+        if roster and roster.get("rows"):
+            cce_roster_merge(str(roster.get("session") or _sess_default).strip(), roster.get("exam", ""), roster.get("scope", ""), roster["rows"])
+            _tz = str(roster.get("session") or _sess_default).strip()
+            updates = list(updates) + [dict(session=_tz, _dummy=True)]
+    except Exception:
+        pass
+    # 💾 Har save ke baad us Session ka "CCE Mark Backup - <session>.xlsx" apne aap update (fail ho to save ko nahi rokta)
+    try:
+        _touched = {str(u.get("session") or _sess_default).strip() for u in updates}
+        _touched = _touched or {_sess_default}
+        for _s in _touched:
+            cce_backup_write(_s, out.fillna("").astype(str))
+    except Exception:
+        pass
+
+# ==========================================================
+# 💾 CCE MARK BACKUP EXCEL
+#   File  : cce_mark_backups/CCE Mark Backup - <Session>.xlsx   (jaise "CCE Mark Backup - 2026-27.xlsx")
+#   Sheet : har Examination ki ek alag sheet, sheet ka naam = Examination ka naam (jaise "B.A. LL.B. (Law) I Semester")
+#   Layout: S. No. | Admission Application No. | Student Name | Father Name | Mother Name | Unique ID | Roll No. | Paper-1..N (CCE-1, CCE-2, CCE-3, Total)  — koi column freeze nahi
+# Marks save hote hi ye file apne aap ban/update ho jaati hai.
+# ==========================================================
+CCE_BACKUP_DIR = "cce_mark_backups"
+CCE_BACKUP_COLLEGE = "GOVT. K.R.G. POST-GRADUATE AUTONOMOUS COLLEGE, GWALIOR (M.P.)"
+CCE_ROSTER_FILE = "cce_backup_roster.csv"
+CCE_ROSTER_COLS = ["Session", "Examination", "Scope", "Application Number", "Student Name", "Father Name", "Mother Name", "Unique ID", "Roll No.", "Order"]
+
+def _cce_nat_key(s):
+    return [int(x) if x.isdigit() else x.lower() for x in re.split(r"(\d+)", str(s))]
+
+def cce_exam_name(subject, option, records=None):
+    """Foil ke 'Examination:' jaisa naam, jaise 'B.A. LL.B. 1st Semester'.
+    Subject filter 'All Subjects' ho to students ki list se Subject/Branch pehchan kar lagata hai."""
+    _o = str(option or "").strip()
+    _m = re.match(r"(?i)\s*(\d+)\s*(?:st|nd|rd|th)?\s*(sem|year)", _o)
+    if _m:
+        _n = int(_m.group(1))
+        _suf = "th" if 10 <= _n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(_n % 10, "th")
+        _sc = f"{_n}{_suf} {'Semester' if _m.group(2).lower() == 'sem' else 'Year'}"
+    else:
+        _sc = _o
+    if _o in ("All Years", "All Year"):
+        _sc = ""
+    # Examination = P7 ke "Select Subject Filter" + "Select Semester / Year Scope" me jo chuna wahi (koi andaza nahi)
+    _sub = "" if str(subject).strip() in ("", "All Subjects") else str(subject).strip()
+    return f"{_sub} {_sc}".strip()
+
+def cce_roster_from_records(records_list):
+    """Foil ki student list -> dict list (foil wale hi order me): Application No., Name, Father, Mother, Unique ID, Roll No."""
+    _c = lambda v: "" if str(v).strip().lower() in ("nan", "none") else str(v).strip()
+    out = []
+    for _r in records_list:
+        out.append({
+            "app": _c(_r.get("Admission Application Number", "")),
+            "name": _c(_r.get("Student Name", "")),
+            "father": _c(_r.get("Father Name", "")),
+            "mother": _c(_r.get("Mother Name", "")),
+            "uid": _c(_r.get("Unique Id", _r.get("Unique ID", ""))),
+            "roll": _c(_r.get("_orig_roll", _r.get("Roll No.", ""))),
+        })
+    return out
+
+def _cce_roster_load():
+    if not os.path.exists(CCE_ROSTER_FILE) or os.path.getsize(CCE_ROSTER_FILE) == 0:
+        return pd.DataFrame(columns=CCE_ROSTER_COLS)
+    try:
+        d = pd.read_csv(CCE_ROSTER_FILE, dtype=str).fillna("")
+    except Exception:
+        return pd.DataFrame(columns=CCE_ROSTER_COLS)
+    for c in CCE_ROSTER_COLS:
+        if c not in d.columns:
+            d[c] = ""
+    return d[CCE_ROSTER_COLS].copy()
+
+def cce_roster_merge(session, exam, scope, rows):
+    d = _cce_roster_load()
+    d = d[~((d["Session"] == session) & (d["Examination"] == exam))]
+    new = pd.DataFrame([[session, exam, scope, x["app"], x["name"], x["father"], x["mother"], x["uid"], x["roll"], str(i)]
+                        for i, x in enumerate(rows)], columns=CCE_ROSTER_COLS)
+    out = pd.concat([d, new], ignore_index=True)
+    tmp = CCE_ROSTER_FILE + ".tmp"
+    out.astype(str).to_csv(tmp, index=False)
+    os.replace(tmp, CCE_ROSTER_FILE)
+
+def cce_backup_path(session):
+    _s = re.sub(r'[\\/:*?"<>|]', "-", str(session or "").strip()) or "Session not recorded"
+    return os.path.join(CCE_BACKUP_DIR, f"CCE Mark Backup - {_s}.xlsx")
+
+def cce_backup_sessions(df=None):
+    df = cce_marks_load() if df is None else df
+    return sorted({str(s).strip() for s in df["Session"].tolist()}, reverse=True)
+
+def _cce_n_papers(scope):
+    m = re.match(r"(?i)\s*(\d+)\s*(?:st|nd|rd|th)?\s*(sem)", str(scope or ""))
+    if not m:
+        m2 = re.match(r"(?i)\s*(VII|VIII|IX|X|XI|XII)\s+sem", str(scope or ""))
+        return 5 if m2 else 6
+    return 5 if int(m.group(1)) >= 7 else 6
+
+_CCE_ONLY_SC = re.compile(r"(?i)^\s*(?:\d+\s*(?:st|nd|rd|th)?|[ivx]+)\s*(?:sem\w*|year)\.?\s*$")
+
+def _cce_fix_exams(items):
+    """items: [(exam, scope, app)] -> exam naam list. Jahan naam sirf '1st Sem.' jaisa hai wahan Master DB se
+    Subject/Branch/Degree (jo us semester ke sabhi students me ek hi ho) lagakar 'B.A. LL.B. 1st Semester' banata hai."""
+    try:
+        mdb = load_live_data().to_dict(orient="records")
+        cols = ("Subject", "Branch", "Degree")
+        a2 = {c: {} for c in cols}
+        for r in mdb:
+            ak = str(r.get("Admission Application Number", "")).strip()
+            for c in cols:
+                v = str(r.get(c, "")).strip()
+                if ak and v and v.lower() not in ("nan", "none"):
+                    a2[c][ak] = v
+        bases = []
+        for ex, sc, ap in items:
+            ex = " ".join(str(ex).split())
+            bases.append(cce_exam_name("", str(sc).strip() or ex) if (not ex or _CCE_ONLY_SC.match(ex)) else None)
+        subj = {}
+        for b in set(x for x in bases if x):
+            apps = {str(ap).strip() for (ex, sc, ap), bb in zip(items, bases) if bb == b}
+            for c in cols:
+                vals = {a2[c][a] for a in apps if a in a2[c]}
+                if len(vals) == 1:
+                    subj[b] = vals.pop(); break
+        return [(" ".join(str(ex).split()) if b is None else (f"{subj[b]} {b}" if b in subj else b))
+                for (ex, sc, ap), b in zip(items, bases)]
+    except Exception:
+        return [" ".join(str(ex).split()) for ex, sc, ap in items]
+
+def cce_backup_bytes(session, df=None):
+    """Ek Session ka backup workbook — F7 foil jaisa layout, har Examination ki alag sheet (sheet ka naam = Examination)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    df = cce_marks_load() if df is None else df
+    sess = str(session or "").strip()
+    d = df[df["Session"].astype(str).str.strip() == sess].copy()
+    ro = _cce_roster_load()
+    ro = ro[ro["Session"].astype(str).str.strip() == sess].copy()
+    # 🆕 Examination naam foil jaisa hi: agar marks-row me naam khali ho ya sirf "1st Sem." jaisa Scope ho,
+    # to usi student (Application No. + Scope) ka foil wala Examination naam roster se uthao; na mile to
+    # foil jaisa "1st Semester" banao (foil me 'Sem.' => 'Semester' hi dikhta hai).
+    _rx_app, _rx_scope = {}, {}
+    for _rr in ro.to_dict(orient="records"):
+        _en = " ".join(str(_rr.get("Examination", "")).split())
+        _sc = str(_rr.get("Scope", "")).strip().upper()
+        if not _en or _en.upper() == _sc:
+            continue
+        _rx_app[(str(_rr.get("Application Number", "")).strip(), _sc)] = _en
+        _rx_scope.setdefault(_sc, set()).add(_en)
+    def _ex_resolve(e, s, a):
+        e = " ".join(str(e).split()); s = str(s).strip(); su = s.upper()
+        if e and e.upper() != su:
+            return e
+        hit = _rx_app.get((str(a).strip(), su))
+        if hit:
+            return hit
+        if len(_rx_scope.get(su, ())) == 1:
+            return next(iter(_rx_scope[su]))
+        return cce_exam_name("", s or e) or e or s
+    d["_ex"] = [_ex_resolve(e, s, a) for e, s, a in zip(d["Examination"], d["Semester/Year"], d["Application Number"])]
+    # Naam me Subject na ho (sirf "1st Semester") to Master Database se uska Subject/Degree jodo (jab us semester ke sab students ka ek hi ho)
+    d["_ex"] = _cce_fix_exams(list(zip(d["_ex"], d["Semester/Year"], d["Application Number"]))) if len(d) else []
+    # Examination ka naam bilkul wahi jo entry ke waqt foil me dikha tha (koi badlav nahi)
+    ro["Examination"] = [_ex_resolve(e, s, a) for e, s, a in zip(ro["Examination"], ro["Scope"], ro["Application Number"])]
+    ro["Examination"] = _cce_fix_exams(list(zip(ro["Examination"], ro["Scope"], ro["Application Number"]))) if len(ro) else []
+    exams = sorted(set(d["_ex"].tolist()) | set(ro["Examination"].tolist()), key=_cce_nat_key) or ["No Data"]
+    wb = Workbook(); wb.remove(wb.active)
+    thin = Side(style="thin", color="000000"); box = Border(left=thin, right=thin, top=thin, bottom=thin)
+    ctr = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    bold = Font(bold=True); small = Font(size=9)
+    used = set()
+    def _cv(v):
+        try:
+            f = float(v); return int(f) if f == int(f) else f
+        except Exception:
+            return v
+    for ex in exams:
+        nm = re.sub(r'[\\/*?:\[\]]', "-", ex).strip() or "Sheet"
+        # Excel sheet naam max 31 akshar: lamba ho to pehle "Semester"->"Sem." phir Subject ka hissa chhota (Semester/Year wala ant bacha rehta hai)
+        if len(nm) > 31:
+            nm = re.sub(r"(?i)\bSemester\b", "Sem.", nm)
+        if len(nm) > 31:
+            _mm = re.search(r"(?i)\s*(\d+\s*(?:st|nd|rd|th)\s*(?:sem\.?|semester|year))\s*$", nm)
+            if _mm:
+                _tail = " " + _mm.group(1).strip()
+                nm = nm[:max(1, 31 - len(_tail))].rstrip() + _tail
+            nm = nm[:31]
+        base, n = nm, 2
+        while nm.lower() in used:
+            nm = f"{base[:28]}-{n}"; n += 1
+        used.add(nm.lower())
+        ws = wb.create_sheet(nm)
+        ds = d[d["_ex"] == ex]
+        rs = ro[ro["Examination"] == ex].copy()
+        scope = (ds["Semester/Year"].iloc[0] if len(ds) else (rs["Scope"].iloc[0] if len(rs) else ex))
+        npap = _cce_n_papers(scope)
+        papers = [f"Paper {k}" for k in range(1, npap + 1)]
+        pk = {_cce_norm_paper(p) for p in papers}
+        papers += sorted({str(x) for x in ds["Paper/Subject"] if _cce_norm_paper(x) not in pk}, key=_cce_nat_key)
+        ID_HDRS = ["S. No.", "Admission Application No.", "Student Name", "Father Name", "Mother Name", "Unique ID", "Roll No."]
+        NID = len(ID_HDRS)
+        ncol = NID + 4 * len(papers)
+        last = get_column_letter(ncol)
+        ws.merge_cells(f"A1:{last}1"); ws["A1"] = CCE_BACKUP_COLLEGE
+        ws["A1"].font = Font(bold=True, size=13); ws["A1"].alignment = ctr
+        ws["A2"] = f"Examination: {ex}"; ws["A2"].font = bold
+        ws[f"{last}2"] = f"Session: {sess or '-'}"; ws[f"{last}2"].font = bold
+        ws[f"{last}2"].alignment = Alignment(horizontal="right")
+        ws.merge_cells(f"A3:{last}3"); ws["A3"] = "CCE List (Internal Evaluation)"
+        ws["A3"].font = Font(bold=True, size=12); ws["A3"].alignment = ctr
+        ws.merge_cells(f"A4:{last}4"); ws["A4"] = "FOIL"
+        ws["A4"].font = Font(bold=True, size=12); ws["A4"].alignment = ctr
+        for i, h in enumerate(ID_HDRS, start=1):
+            ws.merge_cells(start_row=5, start_column=i, end_row=6, end_column=i)
+            c = ws.cell(5, i, h); c.font = bold; c.alignment = ctr; c.border = box; ws.cell(6, i).border = box
+        for k, p in enumerate(papers):
+            c0 = NID + 1 + 4 * k
+            ws.merge_cells(start_row=5, start_column=c0, end_row=5, end_column=c0 + 3)
+            subj = ""
+            try:
+                subj = _p7_subj_get(scope, p)
+            except Exception:
+                subj = ""
+            lab = re.sub(r"(?i)^paper\s+(\d+)$", r"Paper-\1", p) + (f"\n{subj}" if subj else "")
+            c = ws.cell(5, c0, lab); c.font = bold; c.alignment = ctr
+            for j in range(4):
+                ws.cell(5, c0 + j).border = box
+                h = ws.cell(6, c0 + j, ["CCE-1", "CCE-2", "CCE-3", "Total"][j]); h.font = Font(bold=True, size=9); h.alignment = ctr; h.border = box
+        ws.row_dimensions[5].height = 30
+        # students: foil ki poori list (order me), phir marks wale jo list me nahi
+        marks = {}
+        for r in ds.to_dict(orient="records"):
+            a = str(r["Application Number"]).strip()
+            m = marks.setdefault(a, {"roll": "", "name": "", "m": {}})
+            m["roll"] = m["roll"] or str(r["Roll No."]).strip(); m["name"] = m["name"] or str(r["Student Name"]).strip()
+            m["m"][_cce_norm_paper(r["Paper/Subject"])] = [str(r["CCE-I"]).strip(), str(r["CCE-II"]).strip(), str(r["CCE-III"]).strip(), str(r["CCE Total"]).strip()]
+        lst, seen = [], set()
+        if len(rs):
+            rs["_o"] = rs["Order"].map(lambda x: int(x) if str(x).isdigit() else 0)
+            for _, r in rs.sort_values("_o").iterrows():
+                a = str(r["Application Number"]).strip()
+                lst.append({"app": a, "name": str(r["Student Name"]).strip() or marks.get(a, {}).get("name", ""),
+                            "father": str(r["Father Name"]).strip(), "mother": str(r["Mother Name"]).strip(),
+                            "uid": str(r["Unique ID"]).strip(), "roll": str(r["Roll No."]).strip() or marks.get(a, {}).get("roll", "")})
+                if a: seen.add(a)
+        extra = [{"app": a, "name": m["name"], "father": "", "mother": "", "uid": "", "roll": m["roll"]}
+                 for a, m in marks.items() if a not in seen]
+        extra.sort(key=lambda x: _cce_nat_key(x["roll"] or "~"))
+        lst += extra
+        # Master Database se khali Name/Father/Mother/Unique ID/Roll bharo (Application No. se match)
+        try:
+            _mdb = load_live_data()
+            _mp = {}
+            for _mr in _mdb.to_dict(orient="records"):
+                _ak = str(_mr.get("Admission Application Number", "")).strip()
+                if _ak and _ak.lower() != "nan":
+                    _mp[_ak] = _mr
+            for s in lst:
+                _mr = _mp.get(s["app"])
+                if not _mr:
+                    continue
+                for _k, _col in (("name", "Student Name"), ("father", "Father Name"), ("mother", "Mother Name"), ("uid", "Unique ID"), ("roll", "Roll No.")):
+                    if not str(s.get(_k, "")).strip():
+                        _v = str(_mr.get(_col, "")).strip()
+                        s[_k] = "" if _v.lower() in ("nan", "none") else _v
+        except Exception:
+            pass
+        for i, s in enumerate(lst, start=1):
+            rr = 6 + i
+            app = s["app"]
+            for ci, v in enumerate([i, app, s["name"], s["father"], s["mother"], s["uid"], s["roll"]], start=1):
+                ws.cell(rr, ci, v)
+            ws.cell(rr, 1).font = bold
+            mm = marks.get(app, {}).get("m", {}) if app else {}
+            for k, p in enumerate(papers):
+                for j, v in enumerate(mm.get(_cce_norm_paper(p), ["", "", "", ""])):
+                    ws.cell(rr, NID + 1 + 4 * k + j, _cv(v)).font = small
+            for ci in range(1, ncol + 1):
+                c = ws.cell(rr, ci); c.border = box
+                c.alignment = Alignment(horizontal="left" if ci in (3, 4, 5) else "center", vertical="center")
+        for ci, w in enumerate([6, 22, 24, 22, 22, 16, 14], start=1):
+            ws.column_dimensions[get_column_letter(ci)].width = w
+        for ci in range(NID + 1, ncol + 1):
+            ws.column_dimensions[get_column_letter(ci)].width = 6.5
+        ws.freeze_panes = None   # koi row/column freeze nahi
+        ws.page_setup.orientation = "landscape"; ws.page_setup.fitToWidth = 1; ws.page_setup.fitToHeight = 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+    bio = io.BytesIO(); wb.save(bio)
+    return bio.getvalue()
+
+def _cce_rs_val(v):
+    if v is None:
+        return ""
+    if isinstance(v, float):
+        return str(int(v)) if v == int(v) else str(round(v, 2))
+    return " ".join(str(v).split())
+
+def cce_restore_parse(file_bytes, default_session=""):
+    """CCE Mark Backup Excel (har sheet = ek Examination) padhkar list banata hai:
+    [{sheet, exam, session, scope, roster[], updates[], students, warn}] — abhi kuch save nahi karta."""
+    from openpyxl import load_workbook
+    wb = load_workbook(io.BytesIO(file_bytes), data_only=True)
+    ID_MAP = {"admission application no.": "app", "student name": "name", "father name": "father",
+              "mother name": "mother", "unique id": "uid", "roll no.": "roll"}
+    out = []
+    for ws in wb.worksheets:
+        ex, sess = "", ""
+        for r in range(1, 5):
+            for c in range(1, ws.max_column + 1):
+                v = ws.cell(r, c).value
+                if isinstance(v, str):
+                    vs = v.strip()
+                    if vs.lower().startswith("examination:") and not ex:
+                        ex = " ".join(vs.split(":", 1)[1].split())
+                    elif vs.lower().startswith("session:") and not sess:
+                        sess = vs.split(":", 1)[1].strip()
+        if sess == "-":
+            sess = ""
+        info = {"sheet": ws.title, "exam": ex or ws.title, "session": sess or default_session,
+                "scope": "", "roster": [], "updates": [], "students": 0, "warn": ""}
+        out.append(info)
+        _ms = list(re.finditer(r"(?i)(\d+)\s*(?:st|nd|rd|th)?\s*(sem(?:ester)?|year)", info["exam"]))
+        if not _ms:
+            info["warn"] = "Examination naam me Semester/Year nahi mila"
+            continue
+        _n = int(_ms[-1].group(1))
+        _suf = "th" if 10 <= _n % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(_n % 10, "th")
+        info["scope"] = f"{_n}{_suf} " + ("Sem." if _ms[-1].group(2).lower().startswith("sem") else "Year")
+        hdr = None
+        for r in range(1, 15):
+            v = ws.cell(r, 1).value
+            if isinstance(v, str) and v.strip().lower().replace(" ", "") == "s.no.":
+                hdr = r
+                break
+        if hdr is None:
+            info["warn"] = "Header row (S. No.) nahi mili"
+            continue
+        idc, pcols = {}, []
+        for c in range(1, ws.max_column + 1):
+            h = ws.cell(hdr, c).value
+            if h is None or str(h).strip() == "":
+                continue
+            tt = str(h).strip()
+            key = ID_MAP.get(" ".join(tt.lower().split()))
+            if key:
+                idc[key] = c
+            elif tt.lower().replace(" ", "") != "s.no.":
+                lab = tt.split("\n")[0].strip()
+                mp = re.match(r"(?i)^paper\s*-?\s*(\d+)$", lab)
+                pcols.append((c, f"Paper {int(mp.group(1))}" if mp else lab))
+        if "app" not in idc:
+            info["warn"] = "Admission Application No. column nahi mila"
+            continue
+        g = lambda r, k: _cce_rs_val(ws.cell(r, idc[k]).value) if k in idc else ""
+        for r in range(hdr + 2, ws.max_row + 1):
+            app, name = g(r, "app"), g(r, "name")
+            if not app and not name:
+                continue
+            st_row = {"app": app, "name": name, "father": g(r, "father"), "mother": g(r, "mother"),
+                      "uid": g(r, "uid"), "roll": g(r, "roll")}
+            info["roster"].append(st_row)
+            if not app:
+                continue
+            info["students"] += 1
+            for c0, paper in pcols:
+                vals = [_cce_rs_val(ws.cell(r, c0 + j).value) for j in range(4)]
+                vals[:3] = [_cce_mark_fmt(x) for x in vals[:3]]
+                if all(v == "" for v in vals[:3]):
+                    continue
+                info["updates"].append({"app": app, "scope": info["scope"], "paper": paper, "exam": info["exam"],
+                                        "name": name, "roll": st_row["roll"], "vals": vals[:3], "total": vals[3],
+                                        "session": info["session"]})
+    return out
+
+def cce_restore_apply(parsed, overwrite=False):
+    """parse ki hui list ko Marks Database me bharta hai (Application No. + Semester + Paper se match).
+    overwrite=False => jahan marks pehle se saved hain wahan nahi badalta, sirf khali jagah bharta hai."""
+    existing = cce_marks_index(cce_marks_load())
+    n_marks = n_skip = n_sheets = 0
+    for p in parsed:
+        if not p["scope"] or not (p["updates"] or p["roster"]):
+            continue
+        ups = []
+        for u in p["updates"]:
+            if not overwrite:
+                old = existing.get(_cce_key(u["app"], u["scope"], u["paper"]))
+                if old and any(x for x in old):
+                    n_skip += 1
+                    continue
+            ups.append(u)
+        cce_marks_save(ups, roster=({"exam": p["exam"], "scope": p["scope"], "rows": p["roster"], "session": p["session"]}
+                                    if p["roster"] else None))
+        n_marks += len(ups)
+        n_sheets += 1
+    return n_sheets, n_marks, n_skip
+
+def cce_backup_files():
+    """cce_mark_backups/ folder me padi backup Excel files ki list [(session, path)]."""
+    out = []
+    try:
+        for _fn in sorted(os.listdir(CCE_BACKUP_DIR)):
+            _m = re.match(r"^CCE Mark Backup - (.*)\.xlsx$", _fn)
+            if _m:
+                out.append((_m.group(1), os.path.join(CCE_BACKUP_DIR, _fn)))
+    except Exception:
+        pass
+    return out
+
+def cce_backup_delete(session, with_marks=False):
+    """Ek Session ki backup Excel file delete karta hai. with_marks=True ho to us Session ke saved marks
+    (Marks Database) aur student-list (roster) bhi hata deta hai. Return: (file_deleted, marks_rows_deleted)."""
+    _file_del, _rows_del = False, 0
+    _p = cce_backup_path(session)
+    if os.path.exists(_p):
+        os.remove(_p)
+        _file_del = True
+    if with_marks:
+        _sess = str(session or "").strip()
+        _df = cce_marks_load()
+        _keep = _df[_df["Session"].astype(str).str.strip() != _sess]
+        _rows_del = len(_df) - len(_keep)
+        _tmp = CCE_MARKS_FILE + ".tmp"
+        _keep.fillna("").astype(str).to_csv(_tmp, index=False)
+        os.replace(_tmp, CCE_MARKS_FILE)
+        _ro = _cce_roster_load()
+        _ro = _ro[_ro["Session"].astype(str).str.strip() != _sess]
+        _tmp2 = CCE_ROSTER_FILE + ".tmp"
+        _ro.astype(str).to_csv(_tmp2, index=False)
+        os.replace(_tmp2, CCE_ROSTER_FILE)
+    return _file_del, _rows_del
+
+def cce_backup_write(session, df=None):
+    """Backup workbook ko disk par (cce_mark_backups/) safe tareeke se likhta hai."""
+    os.makedirs(CCE_BACKUP_DIR, exist_ok=True)
+    p = cce_backup_path(session)
+    tmp = p + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(cce_backup_bytes(session, df))
+    os.replace(tmp, p)
+    return p
+
+@st.cache_data(show_spinner=False)
+def get_image_base64(path):
+    if os.path.exists(path):
+        with open(path, "rb") as image_file:
+            return f"data:image/png;base64,{base64.b64encode(image_file.read()).decode()}"
+    return ""
+
+# ==========================================================
+# 🧠 स्टेप 3: सेशन स्टेट वेरिएबल्स इनिशियलाइज़ेशन
+# ==========================================================
+if "pre_login_config" not in st.session_state or not isinstance(st.session_state.pre_login_config, dict):
+    st.session_state.pre_login_config = load_pre_login_config()
+
+if "dynamic_lists" not in st.session_state:
+    st.session_state.dynamic_lists = load_dynamic_lists()
+
+if "p1_dropdown_schemas" not in st.session_state:
+    st.session_state.p1_dropdown_schemas = {
+        "file_types": [
+            "admission file", "admission fee file", "unique id file", 
+            "roll no file", "enrollment file", "promotion file", "result file"
+        ],
+        "academic_years": [str(year) for year in range(2014, 2027)],
+        "academic_sessions": [f"{year}-{str(year+1)[2:]}" for year in range(2014, 2027)]
+    }
+
+if "credentials" not in st.session_state or len(st.session_state.credentials) < 14:
+    st.session_state.credentials = load_credentials()
+
+if "column_mappings" not in st.session_state: 
+    st.session_state.column_mappings = load_column_mappings()
+
+if "panel_names" not in st.session_state or set(st.session_state.panel_names.keys()) != set(DEFAULT_PANELS.keys()):
+    st.session_state.panel_names = load_panel_names()
+
+if "notice_text" not in st.session_state:
+    st.session_state.notice_text = load_notice_board()
+
+if "user_role" not in st.session_state: st.session_state.user_role = None  
+if "logged_username" not in st.session_state: st.session_state.logged_username = None
+if "show_login_form" not in st.session_state: st.session_state.show_login_form = False
+if "admin_columns_order" not in st.session_state: st.session_state.admin_columns_order = DEFAULT_COLUMNS.copy()
+if "admin_lock_state" not in st.session_state: st.session_state.admin_lock_state = True
+if "admin_unhide_edit" not in st.session_state: st.session_state.admin_unhide_edit = False
+if "admin_unhide_move" not in st.session_state: st.session_state.admin_unhide_move = False
+if "admin_hide_master_data" not in st.session_state: st.session_state.admin_hide_master_data = False
+if "cce_foil_generated" not in st.session_state: st.session_state.cce_foil_generated = False
+if "p10_reg_list_generated" not in st.session_state: st.session_state.p10_reg_list_generated = False
+
+# 🆕 फ़ाइल अपलोडर को खाली करने के लिए काउंटर (P1 ऑटो-क्लियर मैकेनिज्म हेतु)
+if "uploader_key_counter" not in st.session_state:
+    st.session_state.uploader_key_counter = 0
+
+for k in DEFAULT_PANELS.keys():
+    if f"hide_panel_{k}" not in st.session_state: st.session_state[f"hide_panel_{k}"] = False
+
+# ==========================================================
+# 🧠 स्टेप 3.5: मास्टर रिपॉजिटरी लोड और ऑटो-ईयर कैलकुलेशन इंजन (Duration Based)
+# ==========================================================
+import numpy as _np_fast
+
+def _vectorized_current_year(df, highest_admission_year):
+    """calculate_current_academic_year जैसा ही नियम, पर पूरे DataFrame पर एक साथ (row-by-row apply से कई गुना तेज़)।"""
+    n = len(df)
+    empty = pd.Series([""] * n, index=df.index)
+    dur_s = df["Duration"].astype(str).str.strip() if "Duration" in df.columns else empty
+    adm_s = df["Admission Year"].astype(str).str.strip() if "Admission Year" in df.columns else empty
+    dur_s = dur_s.where(~dur_s.str.lower().str.contains("hour", na=False), "1")   # "30 Hours" jaisa short course = 1 saal
+    dur = pd.to_numeric(dur_s, errors="coerce")
+    adm = pd.to_numeric(adm_s, errors="coerce")
+    bad = (dur_s.eq("") | dur_s.str.lower().eq("nan") | dur_s.eq("0")
+           | ~_np_fast.isfinite(dur) | ~_np_fast.isfinite(adm))
+    dur_i = _np_fast.trunc(dur.where(~bad, 0))
+    adm_i = _np_fast.trunc(adm.where(~bad, 0))
+    diff = highest_admission_year - adm_i
+    ordinals = {0: "1st Year", 1: "2nd Year", 2: "3rd Year", 3: "4th Year", 4: "5th Year", 5: "6th Year"}
+    lbl = diff.map(ordinals)
+    lbl = lbl.where(lbl.notna(), (diff + 1).astype("int64").astype(str) + "th Year")
+    status = df["Status"].astype(str).str.strip().str.upper() if "Status" in df.columns else empty
+    after = _np_fast.where(status.eq("EX-STUDENT"), "EX-STUDENT", "Passout").astype(object)
+    inside = (diff >= 0) & (diff < dur_i)
+    res = _np_fast.select(
+        [bad.to_numpy(), inside.to_numpy(), (diff >= dur_i).to_numpy()],
+        [_np_fast.full(n, "plz Fill the Duretion", dtype=object), lbl.to_numpy(dtype=object), after],
+        default="1st Year")
+    return pd.Series(res, index=df.index)
+
+# 1. डेटाबेस से मूल डेटा लोड करें
+live_db = load_live_data()
+
+# 2. कोर्स Duration के आधार पर लाइव ऑटोमैटिक ईयर कैलकुलेशन इंजन
+if not live_db.empty and "Admission Year" in live_db.columns:
+    try:
+        # एडमिशन ईयर कॉलम से सबसे हाईएस्ट (लेटेस्ट) साल ढूंढें
+        valid_years = pd.to_numeric(live_db["Admission Year"], errors='coerce').dropna()
+        if not valid_years.empty:
+            highest_admission_year = int(valid_years.max())
+            
+            # प्रत्येक रो के लिए लाइव एडमिशन ईयर और कोर्स Duration के आधार पर कैलकुलेट करें
+            def calculate_current_academic_year(row):
+                try:
+                    row_admission_year = row.get("Admission Year", "")
+                    student_status = str(row.get("Status", "")).strip().upper()
+                    
+                    # Duration कॉलम का मान निकालें और स्पेस साफ़ करें
+                    duration_val = str(row.get("Duration", "")).strip()
+                    
+                    # 🚨 नियम: यदि Duration कॉलम खाली है, nan है, तो सीधे अलर्ट दिखाएँ
+                    if not duration_val or duration_val == "" or duration_val.lower() == "nan" or duration_val == "0":
+                        return "plz Fill the Duretion"
+                    
+                    max_duration = 1 if "hour" in duration_val.lower() else int(float(duration_val))
+                    adm_yr = int(float(row_admission_year))
+                    year_diff = highest_admission_year - adm_yr
+                    
+                    # यदि अंतर कोर्स की अवधि के अंदर है (जैसे 1st Year से 6th Year तक)
+                    if 0 <= year_diff < max_duration:
+                        if year_diff == 0: return "1st Year"
+                        elif year_diff == 1: return "2nd Year"
+                        elif year_diff == 2: return "3rd Year"
+                        elif year_diff == 3: return "4th Year"
+                        elif year_diff == 4: return "5th Year"
+                        elif year_diff == 5: return "6th Year"
+                        else: return f"{year_diff + 1}th Year"
+                    
+                    # यदि अंतर कोर्स की अवधि के बराबर या उससे ज़्यादा हो चुका है
+                    elif year_diff >= max_duration:
+                        if student_status == "EX-STUDENT":
+                            return "EX-STUDENT"
+                        else:
+                            return "Passout"
+                    else:
+                        return "1st Year"
+                except:
+                    return "plz Fill the Duretion"
+            
+            # पूरे डेटाबेस ग्रिड को लाइव अपडेट करें
+            # ⚡ पहले हर row पर Python function चलता था (धीमा) — अब वही नियम vectorized (पूरे कॉलम पर एक साथ) चलते हैं
+            live_db["Current Year"] = _vectorized_current_year(live_db, highest_admission_year)
+            if "Year" in live_db.columns:
+                live_db["Year"] = live_db["Current Year"]
+                
+    except Exception as auto_yr_err:
+        st.error(f"करंट ईयर ऑटो-कैलकुलेशन इंजन में तकनीकी समस्या: {auto_yr_err}")
+
+# पी12 और कॉलम मैपिंग के लिए यूटिलिटी फ़ंक्शंस
+def get_display_name(internal_col_name):
+    return st.session_state.column_mappings.get(internal_col_name, internal_col_name)
+
+def get_panel_title(panel_id):
+    return st.session_state.panel_names.get(panel_id, DEFAULT_PANELS[panel_id])
+
+# ==========================================================
+# 🔎 P15 इनलाइन-फ़िल्टर टेबल: हेडर-रो और पहली डेटा-रो के ठीक बीच में हर कॉलम का सर्च बॉक्स
+#    (Streamlit की st.dataframe में यह सुविधा नहीं है, इसलिए यह एक हल्की HTML/JS टेबल है।
+#     फ़िल्टर ब्राउज़र में ही चलता है — टाइप करते ही लाइव, पेज रीलोड/रीरन नहीं होता।)
+#    - कई कॉलम में एक साथ टेक्स्ट भरें तो सभी शर्तें साथ (AND) लागू होती हैं (Contains, केस-इनसेंसिटिव)
+#    - हेडर पर क्लिक करने से Sort (▲/▼); हेडर और सर्च-रो स्क्रॉल करने पर ऊपर चिपकी रहती हैं
+# ==========================================================
+_INLINE_FILTER_TABLE_HTML = """<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:transparent}
+body{font-family:"Inter","Source Sans Pro","Segoe UI","Noto Sans Devanagari","Nirmala UI",Arial,sans-serif;font-size:13.5px;color:#1B2430}
+#bar{display:flex;justify-content:space-between;align-items:center;min-height:30px;padding:0 4px 6px;font-size:13px;color:#0F2A4A}
+#clr{display:none;border:1.5px solid #0F2A4A;background:#fff;border-radius:8px;padding:4px 12px;font-size:12px;font-weight:600;cursor:pointer;color:#0F2A4A}
+#clr:hover{background:#0F2A4A;color:#fff}
+#wrap{border:1px solid #DCE3EC;border-radius:12px;overflow:auto;height:__HEIGHT__px;background:#fff;box-shadow:0 4px 18px rgba(15,42,74,.10)}
+table{border-collapse:separate;border-spacing:0;table-layout:fixed;min-width:100%}
+th,td{padding:0 12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-bottom:1px solid #EEF1F6;border-right:1px solid #F3F5F9;text-align:left}
+td{height:35px;line-height:20px}
+td.n{text-align:center;color:#0F2A4A;font-weight:700;background:#F5F7FA}
+thead th{position:sticky;z-index:2}
+thead tr.h th{top:0;height:36px;font-weight:600;font-size:13px;letter-spacing:.2px;color:#fff;text-align:center;background:linear-gradient(135deg,#0F2A4A 0%,#1D4A7A 100%);border-right:1px solid rgba(255,255,255,.14);border-bottom:2px solid #C9973F;cursor:pointer;user-select:none}
+thead tr.h th:hover{background:linear-gradient(135deg,#1D4A7A 0%,#2A5F9A 100%)}
+thead tr.f th{top:36px;height:40px;padding:4px 6px;background:#EEF2F8;border-bottom:1px solid #DCE3EC;cursor:default}
+thead tr.f input{width:100%;height:30px;border:1px solid #DCE3EC;background:#fff;border-radius:8px;padding:0 9px;font-size:12.5px;font-family:inherit;color:#1B2430;outline:none}
+thead tr.f input:focus{border-color:#C9973F;box-shadow:0 0 0 2px rgba(201,151,63,.25)}
+.ar{font-style:normal;font-size:10px;color:#F2C879}
+tbody tr:nth-child(even) td{background:#FAFBFD}
+tbody tr:nth-child(even) td.n{background:#F5F7FA}
+tbody tr:hover td{background:#FFF6E3}
+</style></head>
+<body>
+<div id="bar"><span id="cnt"></span><button id="clr" type="button">🧹 सर्च साफ़ करें</button></div>
+<div id="wrap"><table id="tbl"><colgroup id="cg"></colgroup><thead id="thead"></thead><tbody id="tbody"></tbody></table></div>
+<script>
+(function(){
+var D = __DATA__;
+var H = D.headers, R = D.rows, W = D.widths;
+var N = R.length, C = H.length;
+var RH = 35, BUF = 10, HEAD_H = 36, FILT_H = 40;
+var wrap = document.getElementById('wrap');
+var thead = document.getElementById('thead');
+var tbody = document.getElementById('tbody');
+var cnt = document.getElementById('cnt');
+var clr = document.getElementById('clr');
+var filters = []; for (var z = 0; z < C; z++) filters.push('');
+var sortCol = -1, sortDir = 1, view = [], timer = null, ticking = false;
+
+function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+var cg = '<col style="width:64px">', total_w = 64;
+for (var w = 0; w < C; w++) { cg += '<col style="width:' + W[w] + 'px">'; total_w += W[w]; }
+document.getElementById('cg').innerHTML = cg;
+document.getElementById('tbl').style.width = total_w + 'px';
+
+var h1 = '<tr class="h"><th>S.No.</th>', h2 = '<tr class="f"><th></th>';
+for (var i = 0; i < C; i++) {
+  h1 += '<th data-c="' + i + '" title="' + esc(H[i]) + '"><span>' + esc(H[i]) + '</span><i class="ar"></i></th>';
+  h2 += '<th><input type="text" data-c="' + i + '" placeholder="🔎 खोजें..." autocomplete="off"></th>';
+}
+thead.innerHTML = h1 + '</tr>' + h2 + '</tr>';
+
+function cmp(x, y){
+  var nx = Number(x), ny = Number(y);
+  if (x.trim() !== '' && y.trim() !== '' && isFinite(nx) && isFinite(ny)) return nx - ny;
+  return x.localeCompare(y, undefined, {numeric: true, sensitivity: 'base'});
+}
+
+function updateArrows(){
+  var ths = thead.querySelectorAll('tr.h th[data-c]');
+  for (var k = 0; k < ths.length; k++) {
+    var c = +ths[k].getAttribute('data-c');
+    ths[k].querySelector('.ar').textContent = (c === sortCol) ? (sortDir === 1 ? ' ▲' : ' ▼') : '';
+  }
+}
+
+function render(){
+  var total = view.length, top = wrap.scrollTop, ch = wrap.clientHeight, hh = HEAD_H + FILT_H;
+  var s = Math.max(0, Math.floor((top - hh) / RH) - BUF);
+  var e = Math.min(total, Math.ceil((top + ch - hh) / RH) + BUF);
+  if (e < s) e = s;
+  var html = '';
+  if (total === 0) {
+    html = '<tr><td colspan="' + (C + 1) + '" style="height:70px;text-align:center;color:#888">कोई रिकॉर्ड मैच नहीं हुआ</td></tr>';
+  } else {
+    if (s > 0) html += '<tr><td colspan="' + (C + 1) + '" style="height:' + (s * RH) + 'px;padding:0;border:0"></td></tr>';
+    for (var p = s; p < e; p++) {
+      var row = R[view[p]];
+      html += '<tr><td class="n">' + (p + 1) + '</td>';
+      for (var c = 0; c < C; c++) {
+        var v = row[c];
+        html += (v.length > 18) ? '<td title="' + esc(v) + '">' + esc(v) + '</td>' : '<td>' + esc(v) + '</td>';
+      }
+      html += '</tr>';
+    }
+    if (e < total) html += '<tr><td colspan="' + (C + 1) + '" style="height:' + ((total - e) * RH) + 'px;padding:0;border:0"></td></tr>';
+  }
+  tbody.innerHTML = html;
+}
+
+function recompute(){
+  var act = [];
+  for (var c = 0; c < C; c++) if (filters[c] !== '') act.push(c);
+  var out = [];
+  for (var i = 0; i < N; i++) {
+    var row = R[i], ok = true;
+    for (var k = 0; k < act.length; k++) {
+      if (row[act[k]].toLowerCase().indexOf(filters[act[k]]) === -1) { ok = false; break; }
+    }
+    if (ok) out.push(i);
+  }
+  if (sortCol >= 0) {
+    var sc = sortCol, sd = sortDir;
+    out.sort(function(a, b){
+      var x = R[a][sc], y = R[b][sc];
+      if (x === '' && y === '') return 0;
+      if (x === '') return 1;
+      if (y === '') return -1;
+      return sd * cmp(x, y);
+    });
+  }
+  view = out;
+  if (act.length) {
+    cnt.innerHTML = '🔎 सर्च फ़िल्टर सक्रिय है — कुल <b>' + out.length + '</b> रिकॉर्ड मैच हुए (पूरे <b>' + N + '</b> रिकॉर्ड्स में से)।';
+    clr.style.display = 'inline-block';
+  } else {
+    cnt.innerHTML = '';
+    clr.style.display = 'none';
+  }
+  render();
+}
+
+thead.addEventListener('input', function(ev){
+  var t = ev.target;
+  if (t.tagName !== 'INPUT') return;
+  filters[+t.getAttribute('data-c')] = t.value.trim().toLowerCase();
+  clearTimeout(timer);
+  timer = setTimeout(function(){ wrap.scrollTop = 0; recompute(); }, 120);
+});
+
+thead.addEventListener('click', function(ev){
+  var th = ev.target.closest ? ev.target.closest('tr.h th') : null;
+  if (!th) return;
+  var c = th.getAttribute('data-c');
+  if (c === null) return;
+  c = +c;
+  if (sortCol === c) { if (sortDir === 1) sortDir = -1; else { sortCol = -1; sortDir = 1; } }
+  else { sortCol = c; sortDir = 1; }
+  updateArrows();
+  recompute();
+});
+
+clr.addEventListener('click', function(){
+  var ins = thead.querySelectorAll('tr.f input');
+  for (var k = 0; k < ins.length; k++) ins[k].value = '';
+  for (var z2 = 0; z2 < C; z2++) filters[z2] = '';
+  wrap.scrollTop = 0;
+  recompute();
+});
+
+wrap.addEventListener('scroll', function(){
+  if (ticking) return;
+  ticking = true;
+  requestAnimationFrame(function(){ ticking = false; render(); });
+});
+window.addEventListener('resize', render);
+
+recompute();
+})();
+</script></body></html>"""
+
+
+def render_inline_filter_table(df, height=520):
+    """DataFrame को ऐसी टेबल में दिखाता है जिसमें हेडर-रो और पहली डेटा-रो के बीच हर कॉलम का सर्च बॉक्स होता है।
+    S.No. कॉलम टेबल खुद जोड़ती है (फ़िल्टर/सॉर्ट के बाद 1, 2, 3... दोबारा गिनती है)।"""
+    safe_df = df.fillna("").astype(str)
+    headers = [str(c) for c in safe_df.columns]
+    rows = safe_df.values.tolist()
+
+    widths = []
+    sample = safe_df.head(300)
+    for i, h in enumerate(headers):
+        longest_cell = max([len(v) for v in sample.iloc[:, i].tolist()] or [0])
+        w = max(len(h) * 8 + 40, longest_cell * 8 + 26)
+        widths.append(int(min(max(w, 100), 340)))
+
+    payload = json.dumps({"headers": headers, "rows": rows, "widths": widths}, ensure_ascii=False)
+    # <script> के अंदर सुरक्षित रखने के लिए
+    payload = payload.replace("</", "<\\/").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+    html_doc = _INLINE_FILTER_TABLE_HTML.replace("__HEIGHT__", str(int(height))).replace("__DATA__", payload)
+    components.html(html_doc, height=int(height) + 44, scrolling=False)
+
+
+# ==========================================================
+# 🎨 P3 jaisa design + 🔎 search system — P4, P5, P6, P7 me use hota hai
+#   p3s_css / p3s_hero / p3s_stats / p3s_sec  -> P3 jaisa Hero banner, Stat cards, Section heading
+#   p3s_colsearch                              -> P3 (Unlock mode) jaisa कॉलम-वार सर्च; filtered DataFrame lautata hai
+#   render_inline_filter_table                 -> P3 (Lock mode) jaisi table: header ke neeche search box + Sort
+# ==========================================================
+_P3S_CSS = """
+<style>
+.p3-hero{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;padding:20px 26px;border-radius:16px;
+  background:linear-gradient(135deg,#0F2A4A 0%,#1D4A7A 100%);border-bottom:4px solid #C9973F;box-shadow:0 6px 20px rgba(15,42,74,.25);margin:0 0 16px 0;}
+.p3-hero .t{margin:0;color:#fff;font-size:25px;font-weight:800;line-height:1.25;}
+.p3-hero .s{margin:5px 0 0 0;color:#C9D6E8;font-size:13.5px;}
+.p3-badge{padding:8px 18px;border-radius:999px;font-weight:700;font-size:14px;white-space:nowrap;}
+.p3-badge.lock{background:#FDECEC;color:#B02A2A;border:1.5px solid #F2B8B8;}
+.p3-badge.unlock{background:#E6F6EC;color:#146C3A;border:1.5px solid #A9DDBE;}
+.p3-badge.edit{background:#FFF3D6;color:#8A5A00;border:1.5px solid #F0D48A;}
+.p3-badge.info{background:#E8F0FA;color:#0F2A4A;border:1.5px solid #C5D5EA;}
+.p3-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:0 0 18px 0;}
+.p3-stat{background:#fff;border:1px solid #DCE3EC;border-left:5px solid #C9973F;border-radius:12px;padding:12px 16px;box-shadow:0 2px 10px rgba(15,42,74,.08);}
+.p3-stat .v{font-size:27px;font-weight:800;color:#0F2A4A;line-height:1.1;}
+.p3-stat .v.sm{font-size:16px;line-height:1.35;padding:5px 0;}
+.p3-stat .l{font-size:12.5px;color:#5b6675;margin-top:4px;}
+.p3-sec{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:800;color:#0F2A4A;margin:6px 0 8px 0;}
+.p3-sec:after{content:"";flex:1;height:2px;background:linear-gradient(90deg,#C9973F,transparent);}
+.p3-hint{font-size:13px;color:#5b6675;margin:2px 0 10px 0;}
+</style>"""
+
+
+def p3s_css():
+    st.markdown(_P3S_CSS, unsafe_allow_html=True)
+
+
+def p3s_hero(icon, title, subtitle, badge_html=""):
+    _t = _html_escape_lib.escape(str(title))
+    st.markdown(f'<div class="p3-hero"><div><div class="t">{icon} {_t}</div>'
+                f'<div class="s">{subtitle}</div></div>{badge_html}</div>', unsafe_allow_html=True)
+
+
+def p3s_stats(items):
+    _h = ""
+    for _v, _l in items:
+        _vs = _html_escape_lib.escape(str(_v))
+        _cls = "v sm" if len(_vs) > 9 else "v"
+        _h += f'<div class="p3-stat"><div class="{_cls}">{_vs}</div><div class="l">{_l}</div></div>'
+    st.markdown(f'<div class="p3-stats">{_h}</div>', unsafe_allow_html=True)
+
+
+def p3s_sec(text):
+    st.markdown(f'<div class="p3-sec">{text}</div>', unsafe_allow_html=True)
+
+
+def _p3s_cell(v):
+    if v is None:
+        return ""
+    try:
+        if pd.isna(v):
+            return ""
+    except Exception:
+        pass
+    if isinstance(v, float):
+        return f"{v:g}"
+    return str(v)
+
+
+def p3s_colsearch(df, prefix, title="🔎 कॉलम-वार सर्च"):
+    """P3 (Unlock mode) jaisa कॉलम-वार सर्च: har column ka apna search box (4 ek row me).
+    Return: (filtered_df, search_active, sig)  — sig = search text ka chhota hash (widget key badalne ke kaam aata hai)."""
+    import hashlib as _hl
+    if df is None or df.empty:
+        return df, False, "0"
+    _cols = [str(c) for c in df.columns]
+    _texts = {}
+    with st.container(border=True):
+        st.markdown(f'<div class="p3-sec">{title}</div>', unsafe_allow_html=True)
+
+        def _clear():
+            for _cc in _cols:
+                st.session_state[f"{prefix}_colsearch_{_cc}"] = ""
+
+        for _rs in range(0, len(_cols), 4):
+            _slots = st.columns(4)
+            for _slot, _cn in zip(_slots, _cols[_rs:_rs + 4]):
+                with _slot:
+                    st.text_input(_cn, key=f"{prefix}_colsearch_{_cn}", placeholder="🔎 खोजें...")
+        _mask = pd.Series(True, index=df.index)
+        for _cn in _cols:
+            _t = str(st.session_state.get(f"{prefix}_colsearch_{_cn}", "") or "").strip()
+            if _t:
+                _texts[_cn] = _t
+                _mask &= df[_cn].map(_p3s_cell).str.contains(_t, case=False, na=False, regex=False)
+        _out = df[_mask]
+        if _texts:
+            _cap_c, _clr_c = st.columns([4, 1])
+            with _cap_c:
+                st.caption(f"🔎 सर्च फ़िल्टर सक्रिय है — कुल `{len(_out)}` रिकॉर्ड मैच हुए (पूरे `{len(df)}` रिकॉर्ड्स में से)।")
+            with _clr_c:
+                st.button("🧹 सर्च साफ़ करें", key=f"{prefix}_clear_col_search_btn", use_container_width=True, on_click=_clear)
+    _sig = _hl.md5(json.dumps(_texts, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:8] if _texts else "0"
+    return _out, bool(_texts), _sig
+
+
+# 📋 P15 Master list ko P3 (Admission Form) jaise columns me dikhane ke liye (sirf dekhne ka view — master CSV nahi badalta)
+_P15_P3_FROM_MASTER = {
+    "Form No.": "Admission Application Number", "Session": "Admission Session", "Category": "Category",
+    "Applied Certificate Course": "Subject", "Duration": "Duration", "Date of Birth": "Date of Birth",
+    "Applicant Name (English)": "Student Name", "Father Name": "Father Name", "Mother Name": "Mother Name",
+    "Permanent Address": "Address", "Mobile No.": "Mobile Number", "Email ID": "Email ID", "Form Date": "Admission Date",
+}
+
+def p15_build_p3_style_view(master_df):
+    """Master ki har row ko P3 ke columns (P1_FORM_COLUMNS) me badalta hai.
+    Value pehle P1 form entry (Form No. se match) se, na mile to Master ke milte-julte column se aati hai."""
+    forms = p1_form_load().fillna("").astype(str)
+    fmap = {}
+    for _r in forms.to_dict(orient="records"):
+        _k = str(_r.get("Form No.", "")).strip()
+        if _k:
+            fmap[_k] = _r
+    out = []
+    for r in master_df.fillna("").astype(str).to_dict(orient="records"):
+        fr = fmap.get(str(r.get("Admission Application Number", "")).strip(), {})
+        row = {}
+        for col in P1_FORM_COLUMNS:
+            v = str(fr.get(col, "")).strip()
+            if not v and col in _P15_P3_FROM_MASTER:
+                v = str(r.get(_P15_P3_FROM_MASTER[col], "")).strip()
+            row[col] = "" if v.lower() == "nan" else v
+        out.append(row)
+    return pd.DataFrame(out, columns=P1_FORM_COLUMNS)
+
+
+
+
+def save_p1_dropdown_schemas():
+    P1_SCHEMA_FILE = "p1_dropdown_config_schema.json"
+    with open(P1_SCHEMA_FILE, "w", encoding="utf-8") as f:
+        json.dump(st.session_state.p1_dropdown_schemas, f, ensure_ascii=False, indent=4)
+
+# ==========================================================
+# 🎨 स्टेप 4: डायनेमिक सीएसएस (CSS) रेंडरिंग इंजन (परफेक्ट स्क्रीन हाइड फिक्स)
+# ==========================================================
+b_color = st.session_state.pre_login_config.get("notice_board_border_color", "#FF5733")
+bg_color = st.session_state.pre_login_config.get("notice_board_bg_color", "#f9f9f9")
+
+st.markdown(f"""
+    <style>
+    /* 📋 स्क्रीन पर इस कंटेनर को पूरी तरह गायब रखें (ताकि नीचे कोई लिस्ट न दिखे) */
+    .print-only-container {{
+        display: none !important;
+    }}
+    
+    @media print {{
+        /* 1. स्क्रीन की बाकी सारी चीजें (हेडर, फॉर्म, बटन्स और ऐप की ओरिजिनल ग्रिड) छुपाएं */
+        header, [data-testid="stHeader"], [data-testid="stSidebar"], 
+        [data-testid="stDecoration"], [data-testid="stNotification"], 
+        [data-testid="stForm"], .header-container, .notice-board,
+        .print-hide, iframe, div.element-container, div[data-testid="stDataFrame"] {{
+            display: none !important;
+        }}
+        
+        /* 2. प्रिंट लेते समय इस कंटेनर और इसके अंदर की टेबल को एक्टिव करें */
+        .print-only-container {{
+            display: block !important;
+        }}
+        .print-only-container table {{
+            display: table !important;
+            width: 100% !important;
+            border-collapse: collapse !important;
+            font-family: Arial, sans-serif !important;
+            font-size: 11px !important;
+            color: #000 !important;
+        }}
+        .print-only-container th {{
+            background-color: #f2f2f2 !important;
+            border: 1px solid #111 !important;
+            padding: 6px !important;
+            font-weight: bold !important;
+            text-align: center !important;
+        }}
+        .print-only-container td {{
+            border: 1px solid #111 !important;
+            padding: 5px !important;
+            text-align: left !important;
+        }}
+        
+        @page {{ 
+            margin: 8mm; 
+            size: A4 landscape; 
+        }}
+    }}
+    
+    /* स्क्रीन डिस्प्ले के लिए सामान्य CSS */
+    .header-container {{ display: flex; align-items: center; gap: 20px; margin-bottom: 20px; }}
+    .header-text {{ display: flex; flex-direction: column; }}
+    .header-text h3 {{ margin: 0 !important; padding: 0 !important; color: #0F2A4A; }}
+    .header-text h1 {{ margin: 0 !important; }}
+    
+    .notice-board {{
+        background-color: {bg_color};
+        border-left: 6px solid {b_color};
+        padding: 15px;
+        margin-bottom: 25px;
+        border-radius: 4px;
+        box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+    }}
+    .notice-title {{ font-weight: bold; color: #333; margin-bottom: 8px; font-size: 18px; }}
+
+    /* ============================================================
+       🎨 UNIFIED INSTITUTIONAL THEME — Navy + Gold
+       Yeh poore app (P1 se P8 tak, login screen samet) par apne aap
+       lagu hota hai kyunki yeh sabhi Streamlit ke standard widgets
+       (headers, buttons, tables, alerts, inputs) ko target karta hai.
+       ============================================================ */
+    @import url('https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap');
+
+    :root {{
+        --pg-navy: #0F2A4A;
+        --pg-navy-light: #1D4A7A;
+        --pg-gold: #C9973F;
+        --pg-gold-dark: #A97A25;
+        --pg-bg: #F5F7FA;
+        --pg-surface: #FFFFFF;
+        --pg-border: #DCE3EC;
+        --pg-text: #1B2430;
+    }}
+
+    [data-testid="stAppViewContainer"], .main, body {{
+        background: var(--pg-bg) !important;
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+        color: var(--pg-text) !important;
+    }}
+    [data-testid="stHeader"] {{ background: transparent !important; }}
+    .block-container {{ padding-top: 2rem !important; }}
+
+    /* --- हेडलाइन्स (h1-h4) — Poppins + Navy, हर सेक्शन-हेड के नीचे गोल्ड अंडरलाइन --- */
+    h1, h2, h3, h4 {{
+        font-family: 'Poppins', 'Inter', sans-serif !important;
+        color: var(--pg-navy) !important;
+        font-weight: 600 !important;
+    }}
+    .stMarkdown h1, .stMarkdown h2, div[data-testid="stHeadingWithActionElements"] h1,
+    div[data-testid="stHeadingWithActionElements"] h2 {{
+        display: inline-block;
+        padding-bottom: 6px;
+        border-bottom: 3px solid var(--pg-gold);
+        margin-bottom: 16px !important;
+    }}
+
+    /* --- बटन्स (सभी पैनल्स के Save/Verify/Delete/Update आदि बटन) --- */
+    .stButton > button, .stDownloadButton > button {{
+        border-radius: 8px !important;
+        font-weight: 600 !important;
+        padding: 0.55rem 1.2rem !important;
+        transition: transform 0.12s ease, box-shadow 0.12s ease !important;
+    }}
+    .stButton > button[kind="primary"] {{
+        background: linear-gradient(135deg, var(--pg-navy) 0%, var(--pg-navy-light) 100%) !important;
+        border: none !important; color: #fff !important;
+    }}
+    .stButton > button[kind="primary"]:hover {{
+        box-shadow: 0 4px 14px rgba(15,42,74,0.30) !important; transform: translateY(-1px);
+    }}
+    .stButton > button[kind="secondary"] {{
+        background: var(--pg-surface) !important; color: var(--pg-navy) !important;
+        border: 1.5px solid var(--pg-navy) !important;
+    }}
+    .stButton > button[kind="secondary"]:hover {{ background: #EEF2F8 !important; }}
+    /* Download/Share बटन्स — Gold accent ताकि 'share' actions बाकी बटन्स से अलग दिखें */
+    .stDownloadButton > button {{
+        background: linear-gradient(135deg, var(--pg-gold-dark) 0%, var(--pg-gold) 100%) !important;
+        color: #fff !important; border: none !important;
+    }}
+    .stDownloadButton > button:hover {{
+        box-shadow: 0 4px 14px rgba(201,151,63,0.38) !important; transform: translateY(-1px);
+    }}
+
+    /* --- लिस्ट/शीट (st.dataframe और st.data_editor) --- */
+    div[data-testid="stDataFrame"], div[data-testid="stDataEditor"] {{
+        border: 1px solid var(--pg-border) !important;
+        border-radius: 10px !important;
+        overflow: hidden !important;
+        box-shadow: 0 1px 4px rgba(15,42,74,0.07) !important;
+    }}
+    div[data-testid="stDataFrame"] [role="columnheader"],
+    div[data-testid="stDataEditor"] [role="columnheader"] {{
+        background: var(--pg-navy) !important; color: #fff !important; font-weight: 600 !important;
+    }}
+
+    /* --- अलर्ट बॉक्स (success/info/warning/error) --- */
+    div[data-testid="stAlert"] {{ border-radius: 8px !important; border-left-width: 5px !important; }}
+
+    /* --- इनपुट फ़ील्ड्स --- */
+    .stTextInput input, .stNumberInput input, .stTextArea textarea,
+    .stSelectbox div[data-baseweb="select"] > div {{
+        border-radius: 6px !important; border-color: var(--pg-border) !important;
+    }}
+    .stTextInput input:focus, .stNumberInput input:focus, .stTextArea textarea:focus {{
+        border-color: var(--pg-gold) !important; box-shadow: 0 0 0 1px var(--pg-gold) !important;
+    }}
+
+    /* --- टैब्स और एक्सपैंडर्स --- */
+    button[data-baseweb="tab"] {{ font-weight: 600 !important; }}
+    button[data-baseweb="tab"][aria-selected="true"] {{
+        color: var(--pg-navy) !important; border-bottom-color: var(--pg-gold) !important;
+    }}
+    details {{ border-radius: 8px !important; border-color: var(--pg-border) !important; }}
+
+    .notice-board {{ border-radius: 10px !important; }}
+    hr {{ border-top: 1px solid var(--pg-border) !important; }}
+
+    /* ============================================================
+       🧭 SIDEBAR NAVIGATION — "Navigate Active Modules" ko
+       Dark-Navy panel ke andar Gold-highlight wale pill buttons
+       jaisa banaya gaya hai, taaki active module turant dikhe.
+       ============================================================ */
+    [data-testid="stSidebar"] {{
+        background: linear-gradient(180deg, #0F2A4A 0%, #0A1E33 100%) !important;
+        border-right: 1px solid #0A1E33 !important;
+    }}
+    [data-testid="stSidebar"] * {{ color: #F2F5FA !important; }}
+    [data-testid="stSidebar"] hr {{ border-top: 1px solid rgba(255,255,255,0.15) !important; }}
+    [data-testid="stSidebar"] label[data-testid="stWidgetLabel"] p {{
+        font-family: 'Poppins','Inter',sans-serif !important;
+        font-size: 16px !important; font-weight: 700 !important;
+        color: #E9C989 !important; letter-spacing: 0.2px;
+        padding-bottom: 10px !important; margin-bottom: 4px !important;
+        border-bottom: 2px solid rgba(233,201,137,0.35);
+    }}
+
+    /* हर मॉड्यूल एक साफ़, अलग-अलग "pill" कार्ड जैसा दिखे */
+    [data-testid="stSidebar"] div[role="radiogroup"] {{
+        display: flex !important; flex-direction: column !important; gap: 7px !important;
+        margin-top: 6px !important;
+    }}
+    [data-testid="stSidebar"] div[role="radiogroup"] label {{
+        background: rgba(255,255,255,0.06) !important;
+        border: 1px solid rgba(255,255,255,0.14) !important;
+        border-radius: 9px !important;
+        padding: 11px 14px !important;
+        margin: 0 !important;
+        width: 100% !important;
+        transition: background 0.15s ease, border-color 0.15s ease, transform 0.1s ease !important;
+        cursor: pointer !important;
+    }}
+    [data-testid="stSidebar"] div[role="radiogroup"] label:hover {{
+        background: rgba(201,151,63,0.18) !important;
+        border-color: #C9973F !important;
+        transform: translateX(2px);
+    }}
+    /* चुना हुआ (Active) मॉड्यूल — गोल्ड हाईलाइट */
+    [data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) {{
+        background: linear-gradient(135deg, #C9973F 0%, #A97A25 100%) !important;
+        border-color: #E9C989 !important;
+        box-shadow: 0 2px 8px rgba(0,0,0,0.25) !important;
+    }}
+    [data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) p {{
+        color: #0F2A4A !important; font-weight: 700 !important;
+    }}
+    /* डिफ़ॉल्ट गोल बुलेट हटाकर साफ़ pill जैसा लुक */
+    [data-testid="stSidebar"] div[role="radiogroup"] label > div:first-child {{
+        display: none !important;
+    }}
+    </style>
+""", unsafe_allow_html=True)
+
+
+# ==========================================================
+# 📝 P1 / P3: "Application For Admission" (Short Term Vocational / Skill Based Certificate Course)
+# P1 me form ka data entry hota hai, P3 me wahi data Excel ke roop me dikhta/download hota hai.
+# ==========================================================
+P1_FORM_FILE = "p1_admission_form_entries.csv"
+P1_FORM_COLUMNS = [
+    "Form No.", "Session", "Category", "Class Studying",
+    "Last Exam Year", "Last Exam Class", "Last Exam Marks Obtained", "Last Exam Marks Total", "Last Exam Percentage",
+    "Applied Certificate Course", "Duration", "Date of Birth",
+    "Applicant Name (Hindi)", "Applicant Name (English)",
+    "Father Name", "Father Occupation", "Father Occupation Type",
+    "Mother Name", "Mother Occupation", "Mother Occupation Type",
+    "Permanent Address", "Mobile No.", "Email ID", "Form Date", "Place", "Entry Timestamp",
+]
+
+P1_REMOVED_BACKUP = "p1_removed_by_master_backup.csv"
+
+
+def p1_prune_to_master(_d):
+    """P8 Master Database hi asli source hai: jis Form No. ki row master me nahi rahi, wo P1 se bhi hat jaati hai
+    (P2/P3/P6/P7 sab P1 se hi padhte hain). Hatane se pehle backup file me daal di jaati hai. Master load na ho paye to kuch nahi hatta."""
+    if _d.empty:
+        return _d
+    try:
+        _m = load_live_data().fillna("").astype(str)
+        if st.session_state.get("_live_db_load_error"):
+            return _d
+        _ids = {p67_row_id(_r) for _, _r in _m.iterrows()}
+        _fn = _d["Form No."].astype(str).str.strip()
+        _gone = (_fn != "") & (~_fn.isin(_ids))
+        if not _gone.any():
+            return _d
+        _bk = _d[_gone].copy()
+        _bk["Removed At"] = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+        _bk.to_csv(P1_REMOVED_BACKUP, mode="a", header=not os.path.exists(P1_REMOVED_BACKUP), index=False, encoding="utf-8-sig")
+        _keep = _d[~_gone].reset_index(drop=True)
+        _keep[P1_FORM_COLUMNS].to_csv(P1_FORM_FILE, index=False, encoding="utf-8-sig")
+        return _keep
+    except Exception:
+        return _d
+
+
+def p1_master_delete(form_nos):
+    """P1/P3 se hatayi gayi entries ko P8 Master Database se bhi hata deta hai (taaki P6/P7 me bhi na dikhein)."""
+    _set = {str(x).strip() for x in form_nos if str(x).strip()}
+    if not _set:
+        return
+    _m = load_live_data().fillna("").astype(str)
+    _mask = _m.apply(lambda _r: p67_row_id(_r) in _set, axis=1)
+    if _mask.any():
+        save_live_data(_m[~_mask].reset_index(drop=True))
+
+
+def p1_form_load():
+    if os.path.exists(P1_FORM_FILE):
+        try:
+            _d = pd.read_csv(P1_FORM_FILE, dtype=str, keep_default_na=False)
+            for _c in P1_FORM_COLUMNS:
+                if _c not in _d.columns:
+                    _d[_c] = ""
+            return p1_fill_course_duration_df(p1_prune_to_master(_d[P1_FORM_COLUMNS]))
+        except Exception:
+            pass
+    return pd.DataFrame(columns=P1_FORM_COLUMNS)
+
+# 🔗 P1/P2/P3 ki Admission Form entries -> P15 ke Master Database (shared_student_database.csv) me apne aap jodna
+#    Form No. = "Admission Application Number" (Application Number apne aap twin-sync se bhar jata hai)
+def _p1_to_master_record(r):
+    def g(k):
+        v = str(r.get(k, "") or "").strip()
+        return "" if v.lower() == "nan" else v
+    _sess = g("Session")
+    _ym = re.match(r"\s*(\d{4})", _sess)
+    return {
+        "Admission Application Number": g("Form No."),
+        "Admission Session": _sess,
+        "Admission Year": _ym.group(1) if _ym else "",
+        "Admission Date": g("Form Date"),
+        "Student Name": g("Applicant Name (English)") or g("Applicant Name (Hindi)"),
+        "Father Name": g("Father Name"),
+        "Mother Name": g("Mother Name"),
+        "Date of Birth": g("Date of Birth"),
+        "Category": g("Category"),
+        "Subject": g("Applied Certificate Course") or P1_DEFAULT_COURSE,
+        "Duration": g("Duration") or P1_DEFAULT_DURATION,
+        "Mobile Number": g("Mobile No."),
+        "Email ID": g("Email ID"),
+        "Address": g("Permanent Address"),
+        "Target Panel Visibility": "P2",
+    }
+
+def _p1_name_key(v):
+    return " ".join(str(v).upper().split())
+
+def p1_sync_to_master(df_forms):
+    """Form entries ko Master DB me upsert karta hai (Form No. + Student Name se match). Master ka baaki data nahi chhuta.
+    Return: (added, updated)."""
+    master = load_live_data()
+    for c in DEFAULT_COLUMNS:
+        if c not in master.columns:
+            master[c] = ""
+    added = updated = 0
+    for r in df_forms.to_dict(orient="records"):
+        rec = _p1_to_master_record(r)
+        if not rec["Admission Application Number"]:
+            continue
+        hit = master.index[
+            (master["Admission Application Number"].astype(str).str.strip() == rec["Admission Application Number"]) &
+            (master["Student Name"].map(_p1_name_key) == _p1_name_key(rec["Student Name"]))]
+        if len(hit):
+            for k, v in rec.items():
+                if v != "" or k in ("Student Name",):
+                    master.loc[hit[0], k] = v
+            updated += 1
+        else:
+            row = {c: "" for c in master.columns}
+            row.update(rec)
+            master = pd.concat([master, pd.DataFrame([row])], ignore_index=True)
+            added += 1
+    save_live_data(master)
+    return added, updated
+
+def p1_master_renumber(old_df, new_df):
+    """Renumber ke baad Master DB ke Form No. bhi naye number se badal deta hai (pehle sab match, phir ek saath badlav)."""
+    master = load_live_data()
+    olds = p1_sort_entries(old_df).reset_index(drop=True)
+    plan = []
+    for i in range(min(len(olds), len(new_df))):
+        o_no = str(olds.at[i, "Form No."]).strip()
+        nm = _p1_name_key(olds.at[i, "Applicant Name (English)"] or olds.at[i, "Applicant Name (Hindi)"])
+        hit = master.index[(master["Admission Application Number"].astype(str).str.strip() == o_no) &
+                           (master["Student Name"].map(_p1_name_key) == nm)]
+        if len(hit):
+            plan.append((hit[0], str(new_df.at[i, "Form No."]).strip()))
+    for idx, n_no in plan:
+        master.loc[idx, "Admission Application Number"] = n_no
+    save_live_data(master)
+
+
+def p1_default_course_duration(course, duration):
+    """Course ka naam / Duration khali ho (type nahi kiya, ya phone se form ki photo me nahi mila) to ye default lagta hai."""
+    c = str(course or "").strip()
+    d = str(duration or "").strip()
+    if not c or c.lower() == "nan":
+        c = P1_DEFAULT_COURSE
+    if not d or d.lower() == "nan":
+        d = P1_DEFAULT_DURATION
+    return c, d
+
+def p1_fill_course_duration_df(df):
+    """DataFrame me jahan Course / Duration khali ho wahan default bhar do."""
+    if df is None or len(df) == 0:
+        return df
+    df = df.copy()
+    for _col, _dv in (("Applied Certificate Course", P1_DEFAULT_COURSE), ("Duration", P1_DEFAULT_DURATION)):
+        if _col in df.columns:
+            _v = df[_col].fillna("").astype(str).str.strip()
+            df[_col] = _v.where(~(_v.eq("") | _v.str.lower().eq("nan")), _dv)
+    return df
+
+def p1_form_save(df_to_save, sync=True):
+    df_to_save = p1_fill_course_duration_df(df_to_save)
+    df_to_save[P1_FORM_COLUMNS].to_csv(P1_FORM_FILE, index=False, encoding="utf-8-sig")
+    if sync:
+        try:
+            p1_sync_to_master(df_to_save[P1_FORM_COLUMNS].fillna("").astype(str))
+        except Exception as _e:
+            try:
+                st.warning(f"⚠️ Entry P1 में सेव हो गई, पर P8 Master Database में जोड़ने में समस्या: {_e}")
+            except Exception:
+                pass
+
+
+def p1_natural_key(text):
+    """'B.A.LL.B 2 Sem' < 'B.A.LL.B 10 Sem' (ank ko sankhya ki tarah), badi-chhoti letter ek jaisi."""
+    return [int(x) if x.isdigit() else x.casefold() for x in re.split(r"(\d+)", str(text).strip())]
+
+def p1_sort_entries(df):
+    """Class Studying (ascending) -> phir Applicant Name (English) (ascending). Index (original labels) wahi rehta hai."""
+    if df.empty:
+        return df
+    _cls = df["Class Studying"].astype(str).str.strip()
+    _nm = df["Applicant Name (English)"].astype(str).str.strip()
+    _order = sorted(df.index, key=lambda i: (_cls[i] == "", p1_natural_key(_cls[i]), _nm[i] == "", p1_natural_key(_nm[i])))
+    return df.loc[_order]
+
+def p1_next_form_no(df):
+    """Agla Form No.: LAW001 se shuru, phir LAW002, LAW003 ..."""
+    _nums = []
+    for x in df["Form No."].astype(str):
+        m = re.fullmatch(r"LAW(\d+)", x.strip(), re.I)
+        if m:
+            _nums.append(int(m.group(1)))
+    return f"LAW{(max(_nums) if _nums else 0) + 1:03d}"
+
+def p1_renumber_law(df):
+    """Class (asc) -> Naam (asc) ke kram me sabko LAW001, LAW002 ... Form No. deta hai."""
+    out = p1_sort_entries(df).copy()
+    out["Form No."] = [f"LAW{n:03d}" for n in range(1, len(out) + 1)]
+    return out.reset_index(drop=True)
+
+# ==========================================================
+# 🧮 P6 (Marks) / 🏆 P7 (Result) — Marks 100 me se, Percentage aur Grade apne aap
+# ==========================================================
+P6_MARKS_FILE = "p6_marks.csv"        # Form No. -> Marks Obtained (yahin save hota hai)
+P6_TOTAL_MARKS = 100                  # ✏️ Total marks
+# ✏️ Grade scale: (minimum percentage, grade) — upar se neeche. Isse kam ho to P7_FAIL_GRADE.
+P7_GRADE_SCALE = [(90, "A+"), (80, "A"), (70, "B+"), (60, "B"), (50, "C"), (40, "D")]
+P7_FAIL_GRADE = "F"
+
+
+def p67_row_id(r):
+    """Master ki ek row ka ID (Form No.): pehla bhara hua ID-column."""
+    for _c in P67_ID_COLUMNS:
+        _v = str(r.get(_c, "")).strip()
+        if _v and _v.lower() != "nan":
+            return _v
+    return ""
+
+
+def p6_marks_migrate_legacy():
+    """Purani p6_marks.csv ke marks ek baar P8 Master Database ke 'Marks Obtained' me daal do (jo master me hain unhi ke)."""
+    if not os.path.exists(P6_MARKS_FILE):
+        return
+    try:
+        _d = pd.read_csv(P6_MARKS_FILE, dtype=str, keep_default_na=False)
+        _old = {str(r["Form No."]).strip(): str(r["Marks Obtained"]).strip() for _, r in _d.iterrows()}
+        _m = load_live_data().fillna("").astype(str)
+        _ch = False
+        for _i in _m.index:
+            _id = p67_row_id(_m.loc[_i])
+            if _id and _old.get(_id) and not str(_m.at[_i, "Marks Obtained"]).strip():
+                _m.at[_i, "Marks Obtained"] = _old[_id]
+                _ch = True
+        if _ch:
+            save_live_data(_m)
+        os.replace(P6_MARKS_FILE, P6_MARKS_FILE + ".migrated")
+    except Exception:
+        pass
+
+
+def p6_marks_load():
+    """{Form No.: Marks} — sirf P8 Master Database se ('Marks Obtained' column). Master se row hati to uske marks bhi gaye."""
+    p6_marks_migrate_legacy()
+    _m = load_live_data().fillna("").astype(str)
+    _out = {}
+    for _, _r in _m.iterrows():
+        _id, _mk = p67_row_id(_r), str(_r.get("Marks Obtained", "")).strip()
+        if _id and _mk and _mk.lower() != "nan":
+            _out[_id] = _mk
+    return _out
+
+
+def p6_marks_save(marks_map):
+    """Marks seedha P8 Master Database ke 'Marks Obtained' column me likhta hai (map me jo ID nahi, uske marks khali)."""
+    _m = load_live_data().fillna("").astype(str)
+    for _i in _m.index:
+        _id = p67_row_id(_m.loc[_i])
+        if _id:
+            _m.at[_i, "Marks Obtained"] = str(marks_map.get(_id, "")).strip()
+    save_live_data(_m)
+
+
+def p67_num(v):
+    try:
+        if v is None or str(v).strip() == "" or str(v).strip().lower() == "nan":
+            return None
+        return float(str(v).strip())
+    except Exception:
+        return None
+
+
+def p67_pct(marks):
+    return None if marks is None or pd.isna(marks) else round(float(marks) * 100.0 / P6_TOTAL_MARKS, 2)
+
+
+def p67_pct_text(marks):
+    _p = p67_pct(marks)
+    return "" if _p is None else f"{_p:.2f}%"
+
+
+def p67_grade(marks):
+    _p = p67_pct(marks)
+    if _p is None:
+        return "—"
+    for _min, _g in P7_GRADE_SCALE:
+        if _p >= _min:
+            return _g
+    return P7_FAIL_GRADE
+
+
+P67_ID_COLUMNS = ["Admission Application Number", "Application Number", "Roll No.", "Unique ID", "Enrollment No.", "Application Enrollment No."]
+
+
+def p67_students():
+    """Sari student list sirf P8 Master Database se. Columns: Form No., Student Name, Father Name.
+    Form No. = pehla bhara hua ID: Admission Application Number -> Application Number -> Roll No. -> Unique ID -> Enrollment No.
+    Master se row delete hui to wo P6 / P7 se bhi hat jaati hai."""
+    _m = load_live_data().fillna("").astype(str)
+    _rows, _seen, _skip = [], set(), 0
+    for _, _r in _m.iterrows():
+        _nm = str(_r.get("Student Name", "")).strip()
+        _fn = p67_row_id(_r)
+        if not _nm and not _fn:
+            continue
+        if not _fn or _fn in _seen:
+            _skip += 1
+            continue
+        _seen.add(_fn)
+        _rows.append({"Form No.": _fn, "Student Name": _nm, "Father Name": str(_r.get("Father Name", "")).strip()})
+    st.session_state["p67_master_rows"] = len(_m)
+    st.session_state["p67_skipped"] = _skip
+    st.session_state["p67_source"] = "P8 Master Database"
+    return pd.DataFrame(_rows, columns=["Form No.", "Student Name", "Father Name"])
+
+
+def p67_base_df():
+    """P8 Master Database ki list + P6 ke saved marks. Columns: Form No., Student Name, Father Name, Marks Obtained."""
+    _d = p67_students()
+    _marks = p6_marks_load()
+    _d["Marks Obtained"] = [p67_num(_marks.get(_fn)) for _fn in _d["Form No."]]
+    return _d
+
+
+# ==========================================================
+# 🧮 P6 working list (draft) — Blank List / Photo se marks / Save to Database
+# Draft sirf P6 me rehti hai. 💾 Save to Database dabate hi marks P7 (p6_marks.csv) me chale jaate hain
+# aur P6 ki draft list khali ho jaati hai.
+# ==========================================================
+P6_AUTOLOAD_FLAG = "p6_autoload_done.flag"   # ek baar auto-load / ya Save ho gaya -> ab P6 sirf Blank List dabane par bharega
+P6_DRAFT_FILE = "p6_draft.csv"        # P6 me abhi chal rahi list: Form No. -> Marks Obtained (khali bhi ho sakta hai)
+
+
+def p6_draft_load():
+    if os.path.exists(P6_DRAFT_FILE):
+        try:
+            _d = pd.read_csv(P6_DRAFT_FILE, dtype=str, keep_default_na=False)
+            return {str(r["Form No."]).strip(): str(r["Marks Obtained"]).strip() for _, r in _d.iterrows()}
+        except Exception:
+            pass
+    return {}
+
+
+def p6_draft_save(d):
+    """Draft file me Form No. + Name + Father Name + Marks sab saath rakhta hai (taaki list dikhane ke liye dobara lookup na lage)."""
+    _names = {}
+    if os.path.exists(P6_DRAFT_FILE):
+        try:
+            _o = pd.read_csv(P6_DRAFT_FILE, dtype=str, keep_default_na=False)
+            for _, _r in _o.iterrows():
+                _names[str(_r["Form No."]).strip()] = (str(_r.get("Student Name", "")), str(_r.get("Father Name", "")))
+        except Exception:
+            pass
+    try:
+        for _, _r in p67_students().iterrows():
+            _names[_r["Form No."]] = (_r["Student Name"], _r["Father Name"])
+    except Exception:
+        pass
+    pd.DataFrame([{"Form No.": k, "Student Name": _names.get(k, ("", ""))[0], "Father Name": _names.get(k, ("", ""))[1], "Marks Obtained": v}
+                  for k, v in d.items()],
+                 columns=["Form No.", "Student Name", "Father Name", "Marks Obtained"]).to_csv(P6_DRAFT_FILE, index=False, encoding="utf-8-sig")
+
+
+def p6_draft_df(draft):
+    """P6 ki list: P8 Master ke students jo draft me hain. Columns: Form No., Student Name, Father Name, Marks Obtained."""
+    _d = p67_students()
+    _d = _d[_d["Form No."].isin(list(draft.keys()))].copy().reset_index(drop=True)
+    _d["Marks Obtained"] = pd.to_numeric(pd.Series([p67_num(draft.get(_fn)) for _fn in _d["Form No."]], dtype="object"), errors="coerce").astype("float64")
+    return _d
+
+
+def p6_vision_rows(data_url, prompt):
+    """Photo + prompt -> (rows, error). Pehle free Gemini, nahi to Claude (ANTHROPIC_API_KEY)."""
+    if _p7_gemini_key():
+        return _p7_gemini_rows(data_url, prompt)
+    _key = None
+    try:
+        _key = st.secrets.get("ANTHROPIC_API_KEY")
+    except Exception:
+        _key = None
+    _key = _key or os.environ.get("ANTHROPIC_API_KEY")
+    if not _key:
+        return None, "Photo पढ़ने के लिए Streamlit Secrets में GEMINI_API_KEY (free) जोड़ें — aistudio.google.com से मिलती है।"
+    try:
+        import anthropic
+    except Exception:
+        return None, "'anthropic' package install नहीं है — requirements.txt में anthropic जोड़ें।"
+    _m = re.match(r"data:(image/[A-Za-z0-9.+-]+);base64,(.*)", str(data_url), re.S)
+    if not _m:
+        return None, "Image पढ़ने लायक format में नहीं मिली।"
+    try:
+        _resp = anthropic.Anthropic(api_key=_key).messages.create(
+            model=F7_OCR_MODEL, max_tokens=8000,
+            messages=[{"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": _m.group(1), "data": _m.group(2)}},
+                {"type": "text", "text": prompt}]}])
+        _txt = "".join(getattr(_b, "text", "") for _b in _resp.content if getattr(_b, "type", "") == "text")
+        _a, _b2 = _txt.find("{"), _txt.rfind("}")
+        if _a < 0 or _b2 <= _a:
+            return None, "Image से कोई table नहीं पढ़ी जा सकी।"
+        return list(json.loads(_txt[_a:_b2 + 1]).get("rows", [])), None
+    except Exception as _e:
+        return None, f"Image पढ़ने में समस्या: {_e}"
+
+
+def p6_ocr_marks_image(data_url):
+    """Marks list ki photo se (S.No., Form No., Name, Marks) padhta hai. Return: (rows, error)."""
+    _prompt = (
+        "This image is a marks list of college students (printed or handwritten). Typical columns: S. No., Form No. / Roll No. / "
+        f"Application No., Student Name, Father Name, Marks Obtained (out of {P6_TOTAL_MARKS}), maybe Signature.\n"
+        "Read EVERY student row. For each row return: s_no, form_no (the ID printed in that row, e.g. LAW001 or 12; \"\" if none), "
+        "name (student name as written; \"\" if none) and marks (the Marks Obtained only).\n"
+        "Rules: marks is a number (decimal allowed) or the text AB for absent. If the marks cell is empty or you cannot read it with "
+        "certainty, use \"\" - never guess or calculate. Ignore Total / Percentage / Signature columns.\n"
+        "Return ONLY valid JSON, no markdown, exactly this shape:\n"
+        '{"rows":[{"s_no":"1","form_no":"LAW001","name":"Ravi Kumar","marks":"78"}]}'
+    )
+    return p6_vision_rows(data_url, _prompt)
+
+
+def p6_apply_ocr(rows, df):
+    """OCR rows ko list (df) ke students se milao: Form No. -> S.No. -> Naam. Return: (filled{form_no: marks}, unmatched[str])."""
+    import difflib as _dl
+    def _fkey(v):
+        v = str(v or "").strip().upper()
+        _m = re.fullmatch(r"(?:LAW)?\s*0*(\d+)", v)
+        return _m.group(1) if _m else v
+    def _nkey(v):
+        return re.sub(r"[^a-z0-9\u0900-\u097F]+", "", str(v or "").casefold())
+    _by_form = {_fkey(r["Form No."]): r["Form No."] for _, r in df.iterrows()}
+    _names = {_nkey(r["Student Name"]): r["Form No."] for _, r in df.iterrows() if _nkey(r["Student Name"])}
+    _order = list(df["Form No."])
+    _filled, _bad = {}, []
+    for _r in rows:
+        _mk = str(_r.get("marks", "") or "").strip()
+        _num = p67_num(_mk)
+        if _num is None or _num < 0 or _num > P6_TOTAL_MARKS:
+            if _mk and _mk.upper() != "AB":
+                _bad.append(f"{_r.get('form_no') or _r.get('s_no') or '?'} {_r.get('name', '')} — marks '{_mk}' सही नहीं")
+            continue
+        _fn = _by_form.get(_fkey(_r.get("form_no"))) if str(_r.get("form_no", "")).strip() else None
+        if not _fn and str(_r.get("name", "")).strip():
+            _nk = _nkey(_r.get("name"))
+            _fn = _names.get(_nk)
+            if not _fn:
+                _c = _dl.get_close_matches(_nk, list(_names.keys()), n=1, cutoff=0.85)
+                _fn = _names[_c[0]] if _c else None
+        if not _fn and not str(_r.get("form_no", "")).strip() and not str(_r.get("name", "")).strip():
+            try:
+                _i = int(str(_r.get("s_no", "")).strip()) - 1
+                _fn = _order[_i] if 0 <= _i < len(_order) else None
+            except Exception:
+                _fn = None
+        if _fn:
+            _filled[_fn] = f"{_num:g}"
+        else:
+            _bad.append(f"{_r.get('form_no') or _r.get('s_no') or '?'} {_r.get('name', '')} — list में नहीं मिला")
+    return _filled, _bad
+
+
+P67_COLLEGE_HI = "शासकीय कमलाराजा कन्या स्नातकोत्तर स्वशासी महाविद्यालय ग्वालियर (म.प्र.)"
+P67_COLLEGE_EN = "Govt. Kamla Raja Girls Post Graduate Autonomous College, Gwalior (M.P.)"
+
+
+def p67_logos():
+    """P3 jaise hi do logo (left: college, right: short-term course) data-URI me. Na mile to ''."""
+    _l = find_college_logo_uri() or get_image_base64(st.session_state.pre_login_config.get("logo_path", "logo pratap.png"))
+    return _l, find_short_term_logo_uri()
+
+
+def p67_excel_bytes(df_out, title, sign=False, show_date=True, landscape=True, subtitle=""):
+    """Logo + college naam + title ke saath formatted .xlsx (P3 ke print jaisa header)."""
+    import base64 as _b64
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    _df = df_out.fillna("").astype(str).reset_index(drop=True)
+    if sign:
+        _df = _df.assign(Signature="")
+    _cols = ["S.No."] + list(_df.columns)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = (re.sub(r"[\\/*?:\[\]]", "-", str(title)).strip("' ")[:28] or "Sheet1")   # Excel sheet name me : / \ ? * [ ] allowed nahi
+    n = len(_cols)
+    _last = get_column_letter(n)
+    for _r, (_txt, _font) in enumerate([
+        (P67_COLLEGE_HI, Font(bold=True, size=14, color="0F2A4A")),
+        (P67_COLLEGE_EN, Font(bold=True, size=11, color="A97A25")),
+        ((str(subtitle), Font(bold=True, size=11, color="0F2A4A")) if subtitle else
+         (f"{title} — {pd.Timestamp.now().strftime('%d-%m-%Y')}" if show_date else str(title), Font(size=10, color="555555")))], start=1):
+        ws.merge_cells(f"A{_r}:{_last}{_r}")
+        ws[f"A{_r}"] = _txt
+        ws[f"A{_r}"].font = _font
+        ws[f"A{_r}"].alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[_r].height = 24
+    if subtitle:   # 🟢 Course | Duration (row 3, bina label ke) ke baad title (row 4)
+        ws.merge_cells(f"A4:{_last}4")
+        ws["A4"] = (f"{title} — {pd.Timestamp.now().strftime('%d-%m-%Y')}" if show_date else str(title))
+        ws["A4"].font = Font(size=10, color="555555")
+        ws["A4"].alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[4].height = 24
+    _hdr = 5
+    _thin = Side(style="thin", color="9AA5B5")
+    for i, c in enumerate(_cols, start=1):
+        _c = ws.cell(row=_hdr, column=i, value=c)
+        _c.font = Font(bold=True, color="FFFFFF")
+        _c.fill = PatternFill("solid", fgColor="0F2A4A")
+        _c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        _c.border = Border(left=_thin, right=_thin, top=_thin, bottom=_thin)
+    for r, row in enumerate(_df.values.tolist(), start=1):
+        for i, v in enumerate([r] + row, start=1):
+            _c = ws.cell(row=_hdr + r, column=i, value=v)
+            _c.border = Border(left=_thin, right=_thin, top=_thin, bottom=_thin)
+            _c.alignment = Alignment(vertical="center", wrap_text=True)
+        if sign:
+            ws.row_dimensions[_hdr + r].height = 28
+    for i, c in enumerate(_cols, start=1):
+        _long = max([len(str(c))] + [len(str(v)) for v in ([*range(1, len(_df) + 1)] if i == 1 else _df.iloc[:, i - 2].head(500))])
+        ws.column_dimensions[get_column_letter(i)].width = 28 if (sign and c == "Signature") else min(max(_long + 3, 8), 40)
+    ws.freeze_panes = f"A{_hdr + 1}"
+    ws.page_setup.orientation = "landscape" if landscape else "portrait"
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.print_title_rows = f"{_hdr}:{_hdr}"
+    for _uri, _anchor in zip(p67_logos(), ("A1", f"{_last}1")):
+        _m = re.match(r"data:image/[a-z+.-]+;base64,(.*)", _uri or "", re.S)
+        if not _m:
+            continue
+        try:
+            _img = XLImage(io.BytesIO(_b64.b64decode(_m.group(1))))
+            _img.width, _img.height = 62, 62
+            ws.add_image(_img, _anchor)
+        except Exception:
+            pass
+    ws.row_dimensions[1].height = 30
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def p67_export_block(df_out, title, fname, key, sign=False, excel=True, show_date=True, landscape=True, subtitle=""):
+    """List ke niche: 📥 Excel + 📄 PDF + 🖨️ Print (A4 Landscape). sign=True: aakhir me khali 'Signature' column."""
+    import html as _h
+    _df = df_out.fillna("").astype(str).reset_index(drop=True)
+    _head = "<th>S.No.</th>" + "".join(f"<th>{_h.escape(str(c))}</th>" for c in _df.columns) + ('<th style="width:200px">Signature</th>' if sign else "")
+    _body = "".join(
+        f"<tr><td>{i + 1}</td>" + "".join(f"<td>{_h.escape(str(v))}</td>" for v in row) + ('<td style="height:30px"></td>' if sign else "") + "</tr>"
+        for i, row in enumerate(_df.values.tolist()))
+    _stamp = pd.Timestamp.now().strftime("%d-%m-%Y")
+    _html = """
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@400;700&display=swap" rel="stylesheet">
+<style>
+ body{margin:0;font-family:"Segoe UI","Noto Sans Devanagari",Arial,sans-serif;background:transparent;}
+ .bar{display:flex;gap:16px;}
+ .bar button{flex:1;height:46px;border:0;border-radius:10px;color:#fff;font-size:15px;font-weight:700;cursor:pointer;box-shadow:0 3px 8px rgba(0,0,0,.22);font-family:inherit;}
+ .bar button:disabled{opacity:.65;cursor:wait;}
+ #pdfBtn{background:linear-gradient(135deg,#E04B4B,#B02A2A);}
+ #prBtn{background:linear-gradient(135deg,#2F6FDB,#1B4A9C);}
+ #area{position:absolute;left:-12000px;top:0;width:__W__px;background:#fff;color:#000;padding:6px;}
+ #area .hd{display:flex;align-items:center;gap:14px;padding:4px 4px 8px 4px;}
+ #area .logo{width:68px;height:68px;object-fit:contain;flex-shrink:0;border-radius:10px;border:1.5px solid #C9973F;background:#fff;}
+ #area .ttl{flex:1;text-align:center;}
+ #area .hi{font-size:17px;font-weight:700;color:#0F2A4A;line-height:1.25;}
+ #area .en{font-size:12.5px;font-weight:700;color:#A97A25;margin-top:1px;}
+ #area .sub{font-size:13px;font-weight:700;color:#0F2A4A;margin-top:4px;}
+ #area .d{text-align:center;margin:0 0 10px 0;font-size:12px;color:#444;}
+ #area table{width:100%;border-collapse:collapse;font-size:13px;}
+ #area th{background:#0F2A4A;color:#fff;padding:7px 8px;border:1px solid #0F2A4A;text-align:left;}
+ #area td{padding:6px 8px;border:1px solid #9aa5b5;}
+ #area tr{page-break-inside:avoid;} #area thead{display:table-header-group;}
+ #area tr:nth-child(even) td{background:#F3F6FA;}
+ @media print{ .bar{display:none;} #area{position:static;width:auto;} @page{size:A4 __ORIENT__;margin:8mm;} }
+</style>
+<div class="bar">
+  <button id="pdfBtn" onclick="mkpdf()">📄 PDF डाउनलोड</button>
+  <button id="prBtn" onclick="window.print()">🖨️ Print</button>
+</div>
+<div id="area">__HEADER__<p class="d">__DATELINE__</p><table><thead><tr>__HEAD__</tr></thead><tbody>__BODY__</tbody></table></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+<script>
+async function mkpdf(){
+  var b=document.getElementById('pdfBtn');
+  if(!window.html2pdf){alert('PDF library load nahi hui (internet check karein). Tab tak Print -> Save as PDF use karein.');return;}
+  b.disabled=true; b.textContent='⏳ बन रही है...';
+  try{ await document.fonts.load('400 14px "Noto Sans Devanagari"','अआइईक'); await document.fonts.ready; }catch(e){}
+  var el=document.getElementById('area').cloneNode(true);
+  el.removeAttribute('id'); el.style.position='static'; el.style.left='0'; el.style.top='0'; el.style.width='__W__px'; el.style.background='#fff';
+  html2pdf().set({margin:8,filename:'__FNAME__.pdf',image:{type:'jpeg',quality:0.98},
+    html2canvas:{scale:2,scrollX:0,scrollY:0,windowWidth:__W__},jsPDF:{unit:'mm',format:'a4',orientation:'__ORIENT__'},
+    pagebreak:{mode:['css']}}).from(el).save().then(function(){b.disabled=false;b.textContent='📄 PDF डाउनलोड';});
+}
+</script>
+"""
+    _lg_l, _lg_r = p67_logos()
+    _hdr_html = ('<div class="hd">' + (f'<img class="logo" src="{_lg_l}">' if _lg_l else '<div class="logo" style="border:none"></div>')
+                 + f'<div class="ttl"><div class="hi">{P67_COLLEGE_HI}</div><div class="en">{P67_COLLEGE_EN}</div>'
+                 + (f'<div class="sub">{_h.escape(subtitle)}</div>' if subtitle else "")
+                 + f'<div class="sub">{_h.escape(title)}</div></div>'
+                 + (f'<img class="logo" src="{_lg_r}">' if _lg_r else '<div class="logo" style="border:none"></div>') + '</div>')
+    _html = (_html.replace("__HEADER__", _hdr_html).replace("__TITLE__", _h.escape(title)).replace("__ORIENT__", "landscape" if landscape else "portrait").replace("__W__", "1062" if landscape else "740").replace("__DATELINE__", f"Date: {_stamp}" if show_date else "")
+                  .replace("__HEAD__", _head).replace("__BODY__", _body).replace("__FNAME__", fname))
+    if excel:
+        _c1, _c2 = st.columns([1, 2])
+        with _c1:
+            st.download_button("📥 Excel डाउनलोड (.xlsx)", data=p67_excel_bytes(_df, title, sign=sign, show_date=show_date, landscape=landscape, subtitle=subtitle),
+                               file_name=f"{fname}.xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                               key=key, use_container_width=True)
+        with _c2:
+            components.html(_html, height=56)
+        st.caption("📄 PDF / 🖨️ Print A4 " + ("Landscape" if landscape else "Portrait") + " में बनता है। PDF बनने में कुछ सेकंड लग सकते हैं।")
+    else:
+        components.html(_html, height=56)
+
+
+
+# ==========================================================
+# 🗓️ P4 -> S4.2 : Date-wise Attendance Register (teacher khali box me P / A likhe)
+# ==========================================================
+P4_MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+P4_ROWS_PER_PAGE = 19      # ek page par kitne students
+P4_MAX_DAYS = 365          # ek baar me max 1 saal
+
+
+def p4_att_dates(d_from, d_to, skip_sunday=True):
+    """From se To tak (dono shamil) ki dates ki list."""
+    _all = [d_from + pd.Timedelta(days=i) for i in range((d_to - d_from).days + 1)]
+    return [d for d in _all if not (skip_sunday and d.weekday() == 6)]
+
+
+def p4_att_months(dates):
+    """Dates ko mahine ke hisab se alag karo: har mahine ka apna page / sheet."""
+    _g = {}
+    for d in dates:
+        _g.setdefault((d.year, d.month), []).append(d)
+    return list(_g.values())
+
+
+def p4_att_month_line(month_dates, session):
+    _d = month_dates[0]
+    return (f"Year: {_d.year}     |     " + (f"Session: {session}     |     " if session else "")
+            + f"Month: {P4_MONTHS[_d.month - 1]}")
+
+
+def p4_att_excel_bytes(df_out, title, dates, session="", subtitle=""):
+    """S4.2 ki Excel: har mahine ki ek sheet, S4.1 jaisa header; date wale box me sirf P / A."""
+    import base64 as _b64
+    from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.datavalidation import DataValidation
+    _df = df_out.fillna("").astype(str).reset_index(drop=True)
+    _thin = Side(style="thin", color="9AA5B5")
+    _box = Border(left=_thin, right=_thin, top=_thin, bottom=_thin)
+    _logos = p67_logos()
+    wb = Workbook()
+    wb.remove(wb.active)
+    for _chunk in p4_att_months(dates):
+        ws = wb.create_sheet(f"{P4_MONTHS[_chunk[0].month - 1]} {_chunk[0].year}")
+        _cols = ["S.No."] + list(_df.columns) + [f"{d:%d}\n{d:%a}" for d in _chunk]
+        _n_info = 1 + len(_df.columns)
+        _last = get_column_letter(len(_cols))
+        _hrows = [
+            (P67_COLLEGE_HI, Font(bold=True, size=14, color="0F2A4A")),
+            (P67_COLLEGE_EN, Font(bold=True, size=11, color="A97A25")),
+            ]
+        if subtitle:   # 🟢 Course | Duration ki line (bina label ke) — title se pehle
+            _hrows.append((str(subtitle), Font(bold=True, size=11, color="0F2A4A")))
+        _hrows.append((str(title), Font(size=10, color="555555")))
+        _hrows += [
+            (p4_att_month_line(_chunk, session), Font(bold=True, size=12, color="0F2A4A")),
+            ("P = Present (उपस्थित)     A = Absent (अनुपस्थित)", Font(size=10, color="0F2A4A"))]
+        for _r, (_txt, _font) in enumerate(_hrows, start=1):
+            ws.merge_cells(f"A{_r}:{_last}{_r}")
+            ws[f"A{_r}"] = _txt
+            ws[f"A{_r}"].font = _font
+            ws[f"A{_r}"].alignment = Alignment(horizontal="center", vertical="center")
+            ws.row_dimensions[_r].height = 24
+        ws.row_dimensions[1].height = 30
+        _hdr = len(_hrows) + 2
+        for i, c in enumerate(_cols, start=1):
+            _c = ws.cell(row=_hdr, column=i, value=c)
+            _c.font = Font(bold=True, color="FFFFFF")
+            _c.fill = PatternFill("solid", fgColor="0F2A4A")
+            _c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            _c.border = _box
+        ws.row_dimensions[_hdr].height = 32
+        for r, row in enumerate(_df.values.tolist(), start=1):
+            for i, v in enumerate([r] + row + [""] * len(_chunk), start=1):
+                _c = ws.cell(row=_hdr + r, column=i, value=v if v != "" else None)
+                _c.border = _box
+                _c.alignment = Alignment(horizontal="center" if i > _n_info else None, vertical="center", wrap_text=True)
+            ws.row_dimensions[_hdr + r].height = 24
+        if len(_df):
+            _dv = DataValidation(type="list", formula1='"P,A"', allow_blank=True)
+            _dv.error, _dv.showErrorMessage = "Sirf P ya A likhein.", True
+            ws.add_data_validation(_dv)
+            _dv.add(f"{get_column_letter(_n_info + 1)}{_hdr + 1}:{_last}{_hdr + len(_df)}")
+        for i, c in enumerate(_cols, start=1):
+            if i > _n_info:
+                _w = 4.5
+            else:
+                _vals = [len(str(len(_df)))] if i == 1 else [len(v) for v in _df.iloc[:, i - 2]]
+                _w = min(max([len(c)] + _vals) + 2, 32)
+            ws.column_dimensions[get_column_letter(i)].width = _w
+        ws.freeze_panes = f"{get_column_letter(_n_info + 1)}{_hdr + 1}"
+        ws.page_setup.paperSize = 9
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.print_title_rows = f"{_hdr}:{_hdr}"
+        ws.page_margins.left = ws.page_margins.right = 0.3
+        for _uri, _anchor in zip(_logos, ("A1", f"{get_column_letter(max(len(_cols) - 1, 1))}1")):
+            _m = re.match(r"data:image/[a-z+.-]+;base64,(.*)", _uri or "", re.S)
+            if not _m:
+                continue
+            try:
+                _img = XLImage(io.BytesIO(_b64.b64decode(_m.group(1))))
+                _img.width, _img.height = 62, 62
+                ws.add_image(_img, _anchor)
+            except Exception:
+                pass
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def p4_att_print_html(df_out, title, dates, fname, session="", subtitle=""):
+    """S4.2 ka PDF / Print (A4 Landscape). Har page alag banta hai, isliye badi list bhi sahi aati hai."""
+    import html as _h
+    _df = df_out.fillna("").astype(str).reset_index(drop=True)
+    _rows = _df.values.tolist()
+    _lg_l, _lg_r = p67_logos()
+    _chunks = p4_att_months(dates)
+    _starts = list(range(0, len(_rows), P4_ROWS_PER_PAGE))
+    _total = len(_chunks) * len(_starts)
+    _info_head = "<th class='sn'>S.No.</th>" + "".join(f"<th>{_h.escape(str(c))}</th>" for c in _df.columns)
+    _pages = []
+    for _chunk in _chunks:
+        _date_head = "".join(f"<th class='dt'>{d:%d}<br><small>{d:%a}</small></th>" for d in _chunk)
+        for _s in _starts:
+            _body = "".join(
+                f"<tr><td class='sn'>{_s + i + 1}</td>" + "".join(f"<td>{_h.escape(v)}</td>" for v in row)
+                + "<td class='dt'></td>" * len(_chunk) + "</tr>"
+                for i, row in enumerate(_rows[_s:_s + P4_ROWS_PER_PAGE]))
+            _pages.append(
+                '<div class="pg"><div class="hd">'
+                + ('<img class="logo l">' if _lg_l else '<div class="logo none"></div>')
+                + f'<div class="ttl"><div class="hi">{P67_COLLEGE_HI}</div><div class="en">{P67_COLLEGE_EN}</div>'
+                + (f'<div class="sub">{_h.escape(subtitle)}</div>' if subtitle else "")
+                + f'<div class="sub">{_h.escape(title)}</div></div>'
+                + ('<img class="logo r">' if _lg_r else '<div class="logo none"></div>') + '</div>'
+                + f'<div class="mon">{_h.escape(p4_att_month_line(_chunk, session))}</div>'
+                + f'<div class="d"><span>Date: {_chunk[0]:%d-%m-%Y} से {_chunk[-1]:%d-%m-%Y} तक</span>'
+                + '<span><b>P</b> = Present &nbsp; <b>A</b> = Absent</span>'
+                + f'<span>Page {len(_pages) + 1} / {_total}</span></div>'
+                + f'<table><thead><tr>{_info_head}{_date_head}</tr></thead><tbody>{_body}</tbody></table></div>')
+    _html = """
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@400;700&display=swap" rel="stylesheet">
+<style>
+ body{margin:0;font-family:"Segoe UI","Noto Sans Devanagari",Arial,sans-serif;background:transparent;}
+ .bar{display:flex;gap:16px;}
+ .bar button{flex:1;height:46px;border:0;border-radius:10px;color:#fff;font-size:15px;font-weight:700;cursor:pointer;box-shadow:0 3px 8px rgba(0,0,0,.22);font-family:inherit;}
+ .bar button:disabled{opacity:.65;cursor:wait;}
+ #pdfBtn{background:linear-gradient(135deg,#E04B4B,#B02A2A);}
+ #prBtn{background:linear-gradient(135deg,#2F6FDB,#1B4A9C);}
+ #area{position:absolute;left:-12000px;top:0;width:1050px;color:#000;}
+ .pg{width:1050px;background:#fff;padding:2px;box-sizing:border-box;}
+ .hd{display:flex;align-items:center;gap:14px;padding:2px 4px 6px 4px;}
+ .logo{width:62px;height:62px;object-fit:contain;flex-shrink:0;border-radius:10px;border:1.5px solid #C9973F;background:#fff;}
+ .logo.none{border:none;}
+ .ttl{flex:1;text-align:center;}
+ .hi{font-size:17px;font-weight:700;color:#0F2A4A;line-height:1.25;}
+ .en{font-size:12.5px;font-weight:700;color:#A97A25;}
+ .sub{font-size:13px;font-weight:700;color:#0F2A4A;margin-top:3px;}
+ .d{display:flex;justify-content:space-between;font-size:12px;color:#333;margin:0 2px 6px 2px;}
+ .mon{text-align:center;font-size:14px;font-weight:700;color:#0F2A4A;white-space:pre;margin:0 0 5px 0;}
+ table{width:100%;border-collapse:collapse;font-size:10.5px;}
+ th{background:#0F2A4A;color:#fff;padding:5px 4px;border:1px solid #0F2A4A;text-align:left;}
+ td{height:27px;padding:1px 4px;border:1px solid #6f7b8c;line-height:1.15;}
+ tr:nth-child(even) td{background:#F3F6FA;}
+ .sn{width:28px;text-align:center;}
+ th.dt,td.dt{width:20px;min-width:20px;padding:2px 0;text-align:center;}
+ th.dt{border-color:#fff;font-size:10.5px;} th small{font-weight:400;font-size:8px;}
+ @media print{
+  .bar{display:none;} #area{position:static;} .pg{break-after:page;} .pg:last-child{break-after:auto;}
+  *{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+  @page{size:A4 landscape;margin:8mm;}
+ }
+</style>
+<div class="bar">
+  <button id="pdfBtn" onclick="mkpdf()">📄 PDF डाउनलोड</button>
+  <button id="prBtn" onclick="window.print()">🖨️ Print</button>
+</div>
+<div id="area">__PAGES__</div>
+<script>
+var LG={l:"__LGL__",r:"__LGR__"};
+['l','r'].forEach(function(k){document.querySelectorAll('img.logo.'+k).forEach(function(i){i.src=LG[k];});});
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script>
+async function mkpdf(){
+  var b=document.getElementById('pdfBtn');
+  if(!window.html2canvas||!window.jspdf){alert('PDF library load nahi hui (internet check karein). Tab tak Print -> Save as PDF use karein.');return;}
+  b.disabled=true;
+  try{
+    try{ await document.fonts.load('400 14px "Noto Sans Devanagari"','अआइईक'); await document.fonts.ready; }catch(e){}
+    var pages=document.querySelectorAll('#area .pg');
+    var pdf=new window.jspdf.jsPDF({unit:'mm',format:'a4',orientation:'landscape'});
+    for(var i=0;i<pages.length;i++){
+      b.textContent='⏳ Page '+(i+1)+' / '+pages.length;
+      var cv=await html2canvas(pages[i],{scale:2,scrollX:0,scrollY:0,windowWidth:1050,backgroundColor:'#ffffff'});
+      var W=281, H=cv.height*W/cv.width;
+      if(H>194){ W=W*194/H; H=194; }
+      if(i){ pdf.addPage('a4','landscape'); }
+      pdf.addImage(cv.toDataURL('image/jpeg',0.95),'JPEG',(297-W)/2,8,W,H);
+    }
+    pdf.save('__FNAME__.pdf');
+  }catch(e){ alert('PDF nahi ban payi. Print -> Save as PDF use karein.'); }
+  b.disabled=false; b.textContent='📄 PDF डाउनलोड';
+}
+</script>
+"""
+    return (_html.replace("__LGL__", _lg_l or "").replace("__LGR__", _lg_r or "")
+                 .replace("__FNAME__", fname).replace("__PAGES__", "".join(_pages)))
+
+
+# ==========================================================
+# 📋 P4 Attendance List  |  📝 P5 Paper Design
+# P5: objective questions (A/B/C/D) -> har student ke liye alag question order (seed + Form No. se fixed),
+#     A4 ek side, 2 columns me print. Questions p5_questions.json me save rehte hain.
+# ==========================================================
+P5_QUESTIONS_FILE = "p5_questions.json"
+P5_OPT_LETTERS = ["A", "B", "C", "D", "E"]
+_P5_HI = {"क": "A", "ख": "B", "ग": "C", "घ": "D"}
+_P5_OPT_SPLIT = re.compile(r"(?:(?<=\s)|^)[\(\[]?([A-Ea-eकखगघ])[\)\]\.:][ \t]*")      # A) (A) A. a) क) (क) A:
+_P5_OPT_SPLIT_NUM = re.compile(r"(?:(?<=\s)|^)[\(\[]?([1-5])[\)\]\.:][ \t]*")           # 1) (1) 1. 1:
+def _p5_letter(x):
+    x = str(x).strip()
+    _m = re.match(r"^(?:(?:ans(?:wer)?|उत्तर|सही\s*उत्तर)(?:\s*[/|]\s*(?:ans(?:wer)?|उत्तर))?\s*[:\-=\.]?\s*)?\(?([A-Ea-eकखगघ1-4])\)?\.?$", x, re.I)
+    if _m:
+        x = _m.group(1)
+    if x in _P5_HI:
+        return _P5_HI[x]
+    if x in ("1", "2", "3", "4", "5"):
+        return P5_OPT_LETTERS[int(x) - 1]
+    return x.upper()
+
+
+def p5_questions_load():
+    try:
+        with open(P5_QUESTIONS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, list) else []
+    except Exception:
+        return []
+
+
+def p5_questions_save(qs):
+    with open(P5_QUESTIONS_FILE, "w", encoding="utf-8") as f:
+        json.dump(qs, f, ensure_ascii=False, indent=1)
+
+
+def _p5_split_with(rx, text):
+    exp, parts = 0, []
+    for m in rx.finditer(text):
+        if exp < len(P5_OPT_LETTERS) and _p5_letter(m.group(1)) == P5_OPT_LETTERS[exp]:
+            parts.append(m)
+            exp += 1
+    if len(parts) < 2:
+        return text.strip(), []
+    q = text[:parts[0].start()].strip()
+    opts = []
+    for i, m in enumerate(parts):
+        end = parts[i + 1].start() if i + 1 < len(parts) else len(text)
+        opts.append(text[m.end():end].strip())
+    return q, opts
+
+
+def _p5_split_options(text):
+    """'question A) x B) y C) z D) w' -> (question, [x, y, z, w]). Options A/B/C/D, (A), A., क/ख/ग/घ, ya 1/2/3/4 (1), 1. — sab chalte hain.
+    Pehle letter-wale options dekhta hai, na mile to number-wale (1,2,3,4)."""
+    q, opts = _p5_split_with(_P5_OPT_SPLIT, text)
+    if len(opts) < 2:
+        q2, opts2 = _p5_split_with(_P5_OPT_SPLIT_NUM, text)
+        if len(opts2) >= 2:
+            return q2, opts2
+    return q, opts
+
+
+_P5_NUM_RE = re.compile(r"^\s*(?:Q\.?\s*)?\d{1,3}\s*[\.\)\-:]\s+", re.I)
+_P5_ANS_RE = re.compile(r"^\s*(?:ans(?:wer)?|उत्तर|सही\s*उत्तर)(?:\s*[/|]\s*(?:ans(?:wer)?|उत्तर))?\s*(?:[:\-=\.]\s*\(?([A-Ea-eकखगघ1-4])|\(([A-Ea-eकखगघ1-4])\))(?![A-Za-z0-9\u0900-\u097F]).*$", re.I)
+
+
+_P5_PAGE_RE = re.compile(r"^\s*[-–—\[\(]*\s*(?:page|pg|p|पृष्ठ|पेज)\s*(?:no\.?|number|सं\.?|संख्या|नं\.?)?\s*[:\-\.]?\s*\d+(?:\s*(?:of|/)\s*\d+)?\s*[-–—\]\)]*\s*$|^\s*[-–—]\s*\d+\s*[-–—]\s*$", re.I)
+
+
+def p5_parse_text(txt):
+    """Paste kiya text -> [{'q','opts','ans'}]. Format: '1. Question' + neeche options (A) B) C) D) ya 1) 2) 3) 4) — alag line ya ek hi line me),
+    optional 'Ans: B' / 'उत्तर/Answer: B'. Numbering na ho to blank line se alag questions maane jaate hain."""
+    lines = [l for l in str(txt or "").replace("\r", "").split("\n") if not _P5_PAGE_RE.match(l)]
+    has_num = sum(1 for l in lines if _P5_NUM_RE.match(l)) >= 2
+    blocks, cur = [], []
+    qn, k = 0, 0
+    for l in lines:
+        if has_num:
+            m = _P5_NUM_RE.match(l)
+            if m:
+                n = int(re.search(r"\d+", m.group(0)).group(0))
+                if not cur:
+                    is_q = True
+                else:
+                    has_let = len(_p5_split_with(_P5_OPT_SPLIT, "\n".join(cur))[1]) >= 2
+                    opt_c = (not has_let) and n == k + 1 and k < 4 and (n != qn + 1 or k >= 1)
+                    is_q = not opt_c
+                if is_q:
+                    if cur:
+                        blocks.append(cur)
+                    cur, qn, k = [l], n, 0
+                else:
+                    cur.append(l)
+                    k += 1
+            elif l.strip() and cur:
+                cur.append(l)
+        else:
+            if l.strip():
+                cur.append(l)
+            elif cur:
+                blocks.append(cur)
+                cur = []
+    if cur:
+        blocks.append(cur)
+    out = []
+    for b in blocks:
+        ans, body = "", []
+        for l in b:
+            m = _P5_ANS_RE.match(l)
+            if m:
+                ans = _p5_letter(m.group(1) or m.group(2))
+            else:
+                body.append(l.strip())
+        text = "\n".join(body)
+        if has_num:
+            text = _P5_NUM_RE.sub("", text, count=1)
+        q, opts = _p5_split_options(text)
+        if q:
+            out.append({"q": q, "opts": opts, "ans": ans if ans in P5_OPT_LETTERS[:max(len(opts), 1)] else ""})
+    return out
+
+
+def p5_qs_df(qs):
+    """Questions list -> table (display ke liye)."""
+    return pd.DataFrame([{"No.": i + 1, "Question": str(q["q"]).replace("\n", " / "),
+                          **{P5_OPT_LETTERS[k]: str(o).replace("\n", " / ") for k, o in enumerate(q["opts"])},
+                          "Ans": q.get("ans", "")} for i, q in enumerate(qs)])
+
+
+def p5_parse_table(df):
+    """Excel/CSV (header=None se padhi hui) -> questions.
+    Header ho ya na ho dono chalega. Bina header: column 1 = Question, column 2-5 = Options, column 6 = Answer.
+    Header ho to: Question/प्रश्न, A B C D (ya Option 1..4), Answer/उत्तर columns naam se pehchaane jaate hain."""
+    df = df.copy().fillna("").astype(str)
+    df = df.loc[~(df.apply(lambda r: all(not str(x).strip() or str(x).strip().lower() == "nan" for x in r), axis=1))].reset_index(drop=True)
+    if df.empty:
+        return []
+    # --- pehli row header hai ya data? ---
+    _HDR_RX = re.compile(r"^(s\.?\s?no\.?|sr\.?\s?no\.?|क्र\.?\s?सं\.?|questions?|प्रश्न|option\s*[a-e1-5]?|opt\s*[a-e1-5]|विकल्प\s*[a-e1-5कखगघ]?|answer|ans|उत्तर|सही\s*उत्तर|correct(\s*answer)?|उत्तर\s*[/|]\s*answer|answer\s*[/|]\s*उत्तर)$", re.I)
+    def _hdr_cell(c):
+        c = str(c).strip()
+        if not c or len(c) > 25:
+            return False
+        return bool(_HDR_RX.match(c)) or bool(re.match(r"^(?:[A-E]|\([A-Ea-e1-5]\)|[कखगघ])$", c))
+    first = [str(x).strip() for x in df.iloc[0].tolist()]
+    has_hdr = sum(_hdr_cell(c) for c in first) >= 2
+    if has_hdr:
+        cols, body = first, df.iloc[1:].reset_index(drop=True)
+    else:
+        cols, body = list(range(df.shape[1])), df
+    body.columns = list(range(body.shape[1]))
+    cols = list(cols)
+    def norm(c):
+        return re.sub(r"[\s_\(\)\.]|option|opt|विकल्प", "", str(c).strip().lower())
+    qi = ai = None
+    oi = {}
+    if has_hdr:
+        for j, c in enumerate(cols):
+            cl = str(c).lower()
+            if qi is None and ("question" in cl or "प्रश्न" in str(c)):
+                qi = j
+            elif ai is None and ("ans" in cl or "उत्तर" in str(c) or "correct" in cl):
+                ai = j
+        for j, c in enumerate(cols):
+            if j in (qi, ai):
+                continue
+            n = norm(c)
+            n = _P5_HI.get(n, n.upper())
+            n = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}.get(n, n)
+            if n in P5_OPT_LETTERS and n not in oi:
+                oi[n] = j
+    if len(oi) < 2:
+        # positional: serial-number column ho to chhod do
+        start = 0
+        if body.shape[1] >= 3 and all(re.match(r"^\s*\d+\s*[\.\)]?\s*$", str(v)) for v in body[0].tolist()):
+            start = 1
+        qi = start
+        n_after = body.shape[1] - (start + 1)
+        if n_after >= 5:
+            opt_cols, ai = list(range(start + 1, start + 5)), start + 5
+        elif n_after == 4:
+            opt_cols, ai = list(range(start + 1, start + 5)), None
+        else:
+            opt_cols, ai = list(range(start + 1, body.shape[1])), None
+        oi = {P5_OPT_LETTERS[k]: j for k, j in enumerate(opt_cols) if k < len(P5_OPT_LETTERS)}
+    if qi is None:
+        qi = next((j for j in range(body.shape[1]) if j not in oi.values() and j != ai), 0)
+    out = []
+    for _, r in body.iterrows():
+        q = str(r.get(qi, "")).strip()
+        if not q or q.lower() == "nan":
+            continue
+        opts = [str(r.get(oi[L], "")).strip() for L in P5_OPT_LETTERS if L in oi]
+        opts = [o for o in opts if o and o.lower() != "nan"]
+        a = ""
+        if ai is not None:
+            raw = str(r.get(ai, "")).strip()
+            if raw and raw.lower() != "nan":
+                a = _p5_letter(raw)
+                if a not in P5_OPT_LETTERS[:len(opts)]:
+                    # answer me option ka poora text likha ho to usse match karo
+                    a = next((P5_OPT_LETTERS[k] for k, o in enumerate(opts) if o.strip() == raw), "")
+        out.append({"q": q, "opts": opts, "ans": a if a in P5_OPT_LETTERS[:max(len(opts), 1)] else ""})
+    return out
+
+
+P5_SETS = ["A", "B", "C", "D", "E", "F", "G", "H"]   # sirf 8 sets: Set A se Set H
+
+
+def p5_student_paper(qs, set_letter, seed, shuffle_opts=False):
+    """Ek Set ka paper: (items, key, set_code). Order (seed + Set letter) se fixed — dobara print karne par wahi order aata hai."""
+    import random, zlib
+    rnd = random.Random(f"{seed}|{set_letter}")
+    order = list(range(len(qs)))
+    rnd.shuffle(order)
+    items, key = [], []
+    for n, qi in enumerate(order, 1):
+        q = qs[qi]
+        opts = list(q.get("opts", []))
+        idx = list(range(len(opts)))
+        if shuffle_opts and len(opts) > 1:
+            rnd.shuffle(idx)
+        new_opts = [opts[i] for i in idx]
+        a = q.get("ans", "")
+        new_a = P5_OPT_LETTERS[idx.index(P5_OPT_LETTERS.index(a))] if a in P5_OPT_LETTERS[:len(opts)] else ""
+        items.append((n, q["q"], new_opts))
+        key.append(new_a)
+    code = str(set_letter)
+    return items, key, code
+
+
+_P5_PAPER_HTML = """
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+ @page{size:A4 __PSIZE__;margin:7mm;}
+ *{-webkit-print-color-adjust:exact;print-color-adjust:exact;}
+ body{margin:0;font-family:"Noto Sans Devanagari","Segoe UI",Arial,sans-serif;background:#dde3ec;color:#000;}
+ .bar{position:sticky;top:0;z-index:5;background:linear-gradient(135deg,#0F2A4A,#1D4A7A);padding:8px 12px;display:flex;gap:14px;align-items:center;border-bottom:3px solid #C9973F;}
+ .bar button{height:40px;padding:0 24px;border:0;border-radius:10px;color:#0F2A4A;font-size:15px;font-weight:700;cursor:pointer;background:linear-gradient(135deg,#F3D9A0,#C9973F);font-family:inherit;box-shadow:0 2px 6px rgba(0,0,0,.3);}
+ .bar button:hover{filter:brightness(1.07);}
+ .bar span{font-size:12.5px;color:#D5E0EE;line-height:1.35;}
+ .src{display:none;}
+ .np{display:none;} .showall .np{display:block;}
+ .page{position:relative;width:__PW__;height:__PH__;margin:10px auto;background:#fff;color:#000;box-sizing:border-box;overflow:hidden;box-shadow:0 3px 14px rgba(15,42,74,.35);page-break-after:always;break-after:page;}
+ .page .body{height:calc(100% - 10mm);overflow:hidden;}
+ .page .pn{position:absolute;left:4mm;right:4mm;bottom:1.5mm;display:flex;justify-content:space-between;font-size:8.5pt;font-weight:600;color:#222;border-top:.25mm solid #888;padding-top:.8mm;}
+ .rh{display:flex;justify-content:space-between;align-items:center;height:5mm;box-sizing:border-box;padding:0 .5mm .6mm;margin-bottom:1.5mm;border-bottom:.35mm solid #000;font-size:9pt;font-weight:700;}
+ .rh .rs{border:.35mm solid #000;border-radius:1mm;padding:0 2.2mm;font-size:9pt;}
+ .page:not(.p1pg) .qs{height:calc(100% - 6.5mm);}
+ .p1{display:block;height:100%;}
+ .p1 .top{width:100%;}
+ /* ---------- Header ---------- */
+ .cn{text-align:center;font-weight:700;font-size:12.5pt;line-height:1.3;letter-spacing:.3px;margin:0 0 2.2mm 0;padding:0 0 1.6mm 0;border-bottom:1.1mm double #000;}
+ .cn .cs{display:inline-block;margin-top:1.4mm;padding:.5mm 5mm;border:.35mm solid #000;border-radius:5mm;font-size:9.5pt;letter-spacing:1.2px;font-weight:700;background:#f1f1f1;}
+ .frm{break-inside:avoid;border:.45mm solid #000;border-radius:1.6mm;padding:0 2.8mm 1.6mm 2.8mm;margin:0 0 2mm 0;font-size:9.5pt;line-height:1.25;overflow:hidden;}
+ .frm .fs{text-align:center;font-weight:700;font-size:9pt;letter-spacing:.8px;background:#e6e6e6;border-bottom:.35mm solid #000;margin:0 -2.8mm 1.4mm -2.8mm;padding:1.1mm 0;}
+ .frm .fl{display:flex;align-items:flex-end;margin:2mm 0 0 0;}
+ .frm .fl>div{display:flex;align-items:flex-end;flex:1;}
+ .frm .fl>div+div{margin-left:4.5mm;}
+ .frm .lb{white-space:nowrap;margin-right:1.5mm;font-weight:600;font-size:9pt;}
+ .frm .vl{flex:1;border-bottom:.3mm dotted #000;min-height:5.2mm;font-weight:700;padding-left:1mm;overflow:hidden;}
+ .frm .vl.st{flex:0 0 11mm;text-align:center;border:.5mm solid #000;border-radius:1.2mm;min-height:7mm;line-height:7mm;font-size:14pt;padding:0;background:#f1f1f1;}
+ .sg2{display:flex;justify-content:flex-end;margin-top:1mm;}
+ .sg2>div{width:44%;text-align:center;font-size:8.5pt;line-height:1.2;}
+ .sg2 .ln{display:block;height:8mm;border-bottom:.3mm solid #000;margin-bottom:.8mm;}
+ .mk{border:.45mm solid #000;border-radius:1.6mm;margin:0 0 2mm 0;font-size:9pt;overflow:hidden;}
+ .mk .mt{background:#e6e6e6;border-bottom:.35mm solid #000;text-align:center;font-weight:700;padding:1.1mm 0;font-size:9pt;letter-spacing:.8px;}
+ .mk table{width:100%;border-collapse:collapse;}
+ .mk td{font-size:8.8pt;width:50%;padding:1mm 2mm;vertical-align:top;line-height:1.25;} .mk td+td{border-left:.3mm solid #000;}
+ .mk .bx{height:11mm;}
+ .sg{display:flex;gap:6mm;margin:0 0 1mm 0;}
+ .bt .sg{gap:6mm;margin:0 0 1.5mm 0;} .bt .sg .ln{height:9mm;}
+ .sg>div{flex:1;text-align:center;font-size:8.5pt;line-height:1.25;}
+ .sg .ln{display:block;height:15mm;border-bottom:.3mm solid #000;margin-bottom:1mm;}
+ .ins{border:.3mm solid #000;border-left-width:1.2mm;border-radius:1.2mm;padding:1.4mm 2.8mm;margin:0 0 2.2mm 0;font-size:9pt;line-height:1.35;background:#fafafa;}
+ .ins .it{font-weight:700;font-size:9pt;margin-bottom:.6mm;letter-spacing:.6px;}
+ .ph{margin:0 0 2.2mm 0;}
+ .ph .tm{display:flex;justify-content:space-between;align-items:center;border:.4mm solid #000;border-radius:1.4mm;background:#f1f1f1;padding:1.2mm 3.5mm;font-size:10.5pt;font-weight:700;margin:0 0 1.4mm 0;}
+ .ph .qt{text-align:center;font-size:11pt;font-weight:700;letter-spacing:.8px;text-transform:uppercase;margin:1.2mm 0;}
+ .ph .nt{display:flex;justify-content:space-between;font-size:10pt;font-weight:600;margin:.6mm 0 0 0;padding:0 1mm 1.2mm;border-bottom:.3mm solid #000;}
+ .p1 .ph{margin-bottom:1.5mm;} .p1 .cn{font-size:12pt;margin:0 0 1.8mm 0;}
+ /* ---------- Landscape: page-1 header 2 column ---------- */
+ .pl .p1 .top{display:grid;grid-template-columns:1.15fr 1fr;grid-template-areas:"cn cn" "frm bt" "ph ins";column-gap:4mm;align-items:start;}
+ .pl .top .cn{grid-area:cn;} .pl .top .frm{grid-area:frm;} .pl .top .bt{grid-area:bt;} .pl .top .ph{grid-area:ph;} .pl .top .ins{grid-area:ins;}
+ .pl .top .ins{margin-top:0;}
+ /* ---------- Questions ---------- */
+ .qs{column-count:2;column-gap:7mm;column-rule:.3mm solid #8a8a8a;line-height:1.38;height:100%;column-fill:auto;box-sizing:border-box;width:100%;overflow:hidden;}
+ .pl .qs{column-count:3;column-gap:6mm;}
+ .q{break-inside:avoid;display:flex;gap:1.6mm;margin:0 0 2.8mm 0;}
+ .qn{flex:0 0 6.4mm;font-weight:700;text-align:left;}
+ .qb{flex:1;min-width:0;}
+ .ql{font-weight:600;}
+ .ql.l2{font-weight:500;color:#222;margin-top:.3mm;}
+ .o{display:grid;gap:1mm 3.2mm;margin-top:1.3mm;}
+ .o.o1{grid-template-columns:1fr;} .o.o2{grid-template-columns:1fr 1fr;} .o.o3{grid-template-columns:1fr 1fr 1fr;} .o.o4{grid-template-columns:1fr 1fr 1fr 1fr;}
+ .op{display:flex;align-items:flex-start;gap:1.4mm;min-width:0;}
+ .ol{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:4.3mm;height:4.3mm;box-sizing:border-box;border:.3mm solid #000;border-radius:50%;font-style:normal;font-weight:700;font-size:.78em;line-height:1;margin-top:.5mm;}
+ .ot{font-weight:400;min-width:0;overflow-wrap:anywhere;}
+ /* ---------- Compact (page limit) ---------- */
+ .cp .qs{column-count:3;column-gap:4mm;column-rule:.25mm solid #bbb;line-height:1.14;}
+ .cp .q{margin:0 0 1mm 0;gap:1mm;} .cp .qn{flex-basis:5mm;} .cp .o{margin-top:.3mm;gap:.4mm 2mm;}
+ .cp .ol{width:3.4mm;height:3.4mm;margin-top:.3mm;}
+ .cp .frm .fl{margin-top:1.2mm;} .cp .frm .vl{min-height:4.2mm;}
+ .pt.cp .qs{column-count:3;}
+ .page.over{outline:3px solid #d33;outline-offset:-3px;}
+ @media print{ body{background:#fff;} .bar{display:none;} .page{margin:0;box-shadow:none;} }
+</style>
+<div class="bar"><button onclick="doPrint()">🖨️ Print (सभी __N__ papers)</button><span>Preview में पहले __PREV__ papers दिखते हैं; Print में सब आते हैं। सारे questions अपने आप pages में बँटते हैं (Page No. नीचे आता है)।<br>Print dialog में Paper A4, Scale 100% रखें (Orientation अपने आप सही आएगा)।</span></div>
+<div id="wrap">__PAPERS__</div>
+<script>
+function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function fits(pg){ var q=pg.querySelector('.qs'); return q.scrollWidth<=q.clientWidth+2; }
+function build(stu,fs){
+  var src=stu.querySelector('.src'), out=stu.querySelector('.pages');
+  out.innerHTML='';
+  var cp=stu.getAttribute('data-compact')==='1', port=stu.getAttribute('data-orient')==='portrait';
+  var setc=stu.getAttribute('data-set')||'', subj=stu.getAttribute('data-subj')||'';
+  var left=[].map.call(src.querySelectorAll('.cn,.frm,.bt,.ins,.ph'),function(n){return n.outerHTML;}).join('');
+  var qs=[].slice.call(src.querySelectorAll('.q')), pages=[];
+  function mk(first){
+    var pg=document.createElement('div'); pg.className='page'+(first?' p1pg':'')+(cp?' cp':'')+(port?' pt':' pl');
+    var st=' style="font-size:'+fs+'pt"';
+    var rh='<div class="rh"><span>'+esc(subj)+'</span><span class="rs">SET '+esc(setc)+'</span></div>';
+    pg.innerHTML=first
+      ? '<div class="body"><div class="p1"><div class="top">'+left+'</div><div class="qs"'+st+'></div></div></div><div class="pn"></div>'
+      : '<div class="body">'+rh+'<div class="qs"'+st+'></div></div><div class="pn"></div>';
+    out.appendChild(pg); pages.push(pg);
+    if(first){ var tp=pg.querySelector('.top'), bd=pg.querySelector('.body'), qb=pg.querySelector('.qs');
+      qb.style.height=Math.max(60, bd.clientHeight-tp.offsetHeight-2)+'px'; }
+    return pg;
+  }
+  var pg=mk(true);
+  qs.forEach(function(q){
+    var c=q.cloneNode(true);
+    var box=pg.querySelector('.qs');
+    box.appendChild(c);
+    if(!fits(pg) && box.children.length>1){
+      box.removeChild(c); pg=mk(false); pg.querySelector('.qs').appendChild(c);
+    }
+  });
+  pages.forEach(function(p,i){ p.querySelector('.pn').innerHTML='<span>Set '+esc(setc)+'</span><span>Page '+(i+1)+' of '+pages.length+'</span><span>'+esc(subj)+'</span>'; });
+  return pages.length;
+}
+var FSH=null, FSMIN=4.5;
+function layout(stu){
+  var fs0=parseFloat(stu.getAttribute('data-fs'))||9, mp=parseInt(stu.getAttribute('data-maxpages'))||0;
+  if(!mp){ build(stu,fs0); return; }
+  var fs;
+  if(FSH===null){
+    if(build(stu,fs0)<=mp){ fs=fs0; }
+    else{
+      var lo=FSMIN, hi=fs0;
+      for(var i=0;i<8;i++){ var mid=(lo+hi)/2; if(build(stu,mid)<=mp){lo=mid;}else{hi=mid;} }
+      fs=Math.floor(lo*10)/10;
+    }
+    FSH=fs;
+  }else{ fs=Math.min(fs0,FSH); }
+  var n=build(stu,fs);
+  while(n>mp && fs>FSMIN){ fs=Math.round((fs-0.2)*10)/10; n=build(stu,fs); if(fs<FSH){FSH=fs;} }
+  if(n>mp){ stu.querySelectorAll('.page').forEach(function(p,i){ if(i>=mp){p.classList.add('over');} }); }
+  stu.setAttribute('data-usedfs',fs);
+}
+function buildAll(){
+  document.querySelectorAll('.stu').forEach(function(s){
+    if(s.offsetParent!==null){ layout(s); }
+  });
+}
+function doPrint(){ document.body.classList.add('showall'); buildAll(); setTimeout(function(){window.print();},300); }
+window.onafterprint=function(){document.body.classList.remove('showall');};
+window.onload=buildAll; if(document.fonts&&document.fonts.ready){document.fonts.ready.then(buildAll);}
+</script>
+"""
+
+
+def _p5_opts_cls(opts):
+    """Options ki lambai ke hisab se layout: chhote options ek line me (4 / 3), medium 2 column, lambe ek-ek line me."""
+    n = len(opts)
+    L = 0
+    for o in opts:
+        L = max(L, len(" ".join(x.strip() for x in str(o).split("\n") if x.strip())))
+    if n == 4 and L <= 6:
+        return "o4"
+    if n == 3 and L <= 9:
+        return "o3"
+    if n <= 4 and L <= 30:
+        return "o2"
+    return "o1"
+
+
+def p5_build_html(qs, students, seed, shuffle_opts, exam, subject, date_txt, time_txt, max_marks, font_pt, preview_n=3, meta=None, max_pages=0):
+    """students: DataFrame (Form No., Student Name, Father Name). Return (html, key_df).
+    Paper multi-page banta hai (100+ questions bhi poore aate hain) aur har page ke neeche Set / Page No. aata hai."""
+    import html as _h
+    meta = meta or {}
+    E = lambda x: _h.escape(str(x or ""))
+    papers, key_rows = [], []
+    _set_cache = {}
+    _is_port = str(meta.get("orient", "")).lower().startswith("p")
+    for i, (_, r) in enumerate(students.iterrows()):
+        fn, nm, fa = str(r["Form No."]), str(r["Student Name"]), str(r["Father Name"])
+        _sl = P5_SETS[i % len(P5_SETS)]
+        if _sl not in _set_cache:
+            _set_cache[_sl] = p5_student_paper(qs, _sl, seed, shuffle_opts)
+        items, key, code = _set_cache[_sl]
+        qh = []
+        for n, qt, opts in items:
+            def _opt(o):
+                ls = [x.strip() for x in str(o).split("\n") if x.strip()]
+                return _h.escape(ls[0] + (" (" + " ".join(ls[1:]) + ")" if len(ls) > 1 else "")) if ls else ""
+            oh = "".join(f'<span class="op"><i class="ol">{k + 1}</i><span class="ot">{_opt(o)}</span></span>' for k, o in enumerate(opts))
+            _qls = [x.strip() for x in str(qt).split("\n") if x.strip()]
+            qtxt = "".join(f'<div class="ql{" l2" if j else ""}">{_h.escape(x)}</div>' for j, x in enumerate(_qls))
+            qh.append(f'<div class="q"><div class="qn">{n}.</div><div class="qb">{qtxt}'
+                      + (f'<div class="o {_p5_opts_cls(opts)}">{oh}</div>' if oh else "") + "</div></div>")
+        mins = (f'<span>Min. Marks: {E(meta.get("min_marks"))}</span>' if str(meta.get("min_marks") or "").strip() else "<span></span>")
+        hdr = ('<div class="ph">'
+               + f'<div class="tm"><span>Time: {E(time_txt)}</span>{mins}<span>Max. Marks: {E(max_marks)}</span></div>'
+               + (f'<div class="qt">{E(meta.get("qtype"))}</div>' if str(meta.get("qtype") or "").strip() else "")
+               + (f'<div class="nt"><span>NOTE: {E(meta.get("note"))}</span><span>{E(meta.get("marks_line"))}</span></div>'
+                  if (str(meta.get("note") or "").strip() or str(meta.get("marks_line") or "").strip()) else "")
+               + '</div>')
+        def _fl(*cells):
+            return '<div class="fl">' + "".join(f'<div><span class="lb">{l}</span><span class="vl{" st" if l == "Set" else ""}">{E(v)}</span></div>' for l, v in cells) + '</div>'
+        # Form No., Name, Father's Name, Date of Exam khali (haath se bharenge); sirf Set bhara hua aata hai
+        frm = ('<div class="frm"><div class="fs">STUDENT DETAILS / विद्यार्थी विवरण</div>'
+               + _fl(("Form No. / फॉर्म नं.", ""), ("Roll No.", ""), ("Set", code))
+               + _fl(("Name / नाम", ""))
+               + _fl(("Father's Name / पिता का नाम", ""))
+               + _fl(("Subject / विषय", subject), ("Date of Exam / दिनांक", ""))
+               + '<div class="sg2"><div><span class="ln"></span>Signature of Student<br>विद्यार्थी के हस्ताक्षर</div></div>'
+               + '</div>')
+        _ins_lines = [x.strip() for x in str(meta.get("instr") or "").split("\n") if x.strip()]
+        ins = ('<div class="ins"><div class="it">INSTRUCTIONS / निर्देश</div>' + "".join(f"<div>{k + 1}. {E(x)}</div>" for k, x in enumerate(_ins_lines)) + '</div>') if _ins_lines else ""
+        bt = ('<div class="bt"><div class="mk"><div class="mt">FOR EXAMINER USE / जाँचकर्ता हेतु</div><table>'
+              '<tr><td>Marks Obtained (in figures)<br>प्राप्तांक (अंकों में)<div class="bx"></div></td>'
+              '<td>Marks Obtained (in words)<br>प्राप्तांक (शब्दों में)<div class="bx"></div></td></tr></table></div>'
+              '<div class="sg"><div><span class="ln"></span>Signature of Invigilator<br>निरीक्षक के हस्ताक्षर</div>'
+              '<div><span class="ln"></span>Signature of Examiner<br>कॉपी जाँचकर्ता के हस्ताक्षर</div></div></div>')
+        papers.append(f'<section class="stu{"" if i < preview_n else " np"}" data-fs="{font_pt}" data-maxpages="{int(max_pages or 0)}" data-compact="{1 if max_pages else 0}" data-orient="{"portrait" if _is_port else "landscape"}" data-set="{E(code)}" data-subj="{E(subject)}">'
+                      f'<div class="src"><div class="cn">GOVERNMENT KAMLA RAJA GIRLS POST GRADUATE (AUTONOMOUS) COLLEGE, GWALIOR<br><span class="cs">QUESTION PAPER / प्रश्न-पत्र</span></div>{frm}{bt}{ins}{hdr}{"".join(qh)}</div><div class="pages"></div></section>')
+        key_rows.append([fn, nm, code] + [(str(P5_OPT_LETTERS.index(x) + 1) + " (" + x + ")") if x in P5_OPT_LETTERS else "" for x in key])
+    _orient = "portrait" if _is_port else "landscape"
+    _pw, _ph = ("196mm", "283mm") if _is_port else ("283mm", "196mm")
+    html = (_P5_PAPER_HTML.replace("__PSIZE__", _orient).replace("__PW__", _pw).replace("__PH__", _ph)
+            .replace("__PAPERS__", "".join(papers)).replace("__N__", str(len(papers)))
+            .replace("__PREV__", str(min(preview_n, len(papers)))))
+    key_df = pd.DataFrame(key_rows, columns=["Form No.", "Student Name", "Set Code"] + [f"Q{n}" for n in range(1, len(qs) + 1)])
+    return html, key_df
+
+
+P2_OCR_FIELDS = [c for c in P1_FORM_COLUMNS if c != "Entry Timestamp"]
+
+def p2_image_to_data_url(file_bytes, mime):
+    """Upload ki gayi photo ko (zarurat par chhota karke) data-URL me badalta hai."""
+    import base64 as _b64
+    try:
+        from PIL import Image, ImageOps
+        _im = ImageOps.exif_transpose(Image.open(io.BytesIO(file_bytes))).convert("RGB")
+        _im.thumbnail((2200, 2200))
+        _buf = io.BytesIO()
+        _im.save(_buf, format="JPEG", quality=88)
+        return "data:image/jpeg;base64," + _b64.b64encode(_buf.getvalue()).decode()
+    except Exception:
+        return f"data:{mime};base64," + _b64.b64encode(file_bytes).decode()
+
+def p2_clean_hindi(txt):
+    """Hindi naam se faltu cheezein (box lines, English letters, digits, symbols) hatata hai; sirf Devanagari + space rakhta hai."""
+    import unicodedata as _ud
+    t = _ud.normalize("NFC", str(txt or ""))
+    t = re.sub(r"[​‌‍﻿]", "", t)
+    t = re.sub(r"[^ऀ-ॿ\s]", " ", t)
+    t = re.sub(r"[।॥०-९]", " ", t)       # purna viram aur Devanagari ank
+    t = re.sub(r"\s+", " ", t).strip()
+    return t if re.search(r"[क-हऄ-औ]", t) else ""
+
+def p2_text_json(prompt):
+    """Sirf text prompt (bina image) Gemini/Claude ko bhejta hai. Return: (dict, error)."""
+    _txt = None
+    if _p7_gemini_key():
+        try:
+            import requests as _rq
+        except Exception:
+            return None, "'requests' package नहीं मिला।"
+        _last = "Gemini से जवाब नहीं मिला।"
+        for _model in list(GEMINI_OCR_MODELS):
+            try:
+                _r = _rq.post(f"https://generativelanguage.googleapis.com/v1beta/models/{_model}:generateContent",
+                              headers={"x-goog-api-key": _p7_gemini_key(), "Content-Type": "application/json"},
+                              json={"contents": [{"parts": [{"text": prompt}]}],
+                                    "generationConfig": {"temperature": 0, "responseMimeType": "application/json"}}, timeout=90)
+            except Exception as _e:
+                _last = str(_e); continue
+            if _r.status_code == 200:
+                try:
+                    _txt = "".join(_p.get("text", "") for _p in _r.json()["candidates"][0]["content"]["parts"])
+                    break
+                except Exception as _e:
+                    return None, str(_e)
+            _last = f"Gemini error {_r.status_code}"
+        if _txt is None:
+            return None, _last
+    else:
+        _key = None
+        try:
+            _key = st.secrets.get("ANTHROPIC_API_KEY")
+        except Exception:
+            _key = None
+        _key = _key or os.environ.get("ANTHROPIC_API_KEY")
+        if not _key:
+            return None, "API key नहीं मिली।"
+        try:
+            import anthropic
+            _resp = anthropic.Anthropic(api_key=_key).messages.create(
+                model=F7_OCR_MODEL, max_tokens=2000, messages=[{"role": "user", "content": prompt}])
+            _txt = "".join(getattr(_b, "text", "") for _b in _resp.content if getattr(_b, "type", "") == "text")
+        except Exception as _e:
+            return None, str(_e)
+    _a, _z = _txt.find("{"), _txt.rfind("}")
+    if _a < 0 or _z <= _a:
+        return None, "जवाब समझ नहीं आया।"
+    try:
+        return json.loads(_txt[_a:_z + 1]), None
+    except Exception as _e:
+        return None, str(_e)
+
+def p2_fix_hindi_names(records):
+    """Har record ka Hindi naam English naam ke hisaab se sahi Devanagari spelling me theek karta hai (ek hi call me sab)."""
+    items = []
+    for i, r in enumerate(records):
+        en = str(r.get("Applicant Name (English)", "")).strip()
+        hi = p2_clean_hindi(r.get("Applicant Name (Hindi)", ""))
+        r["Applicant Name (Hindi)"] = hi
+        if en or hi:
+            items.append({"i": i, "english": en, "ocr_hindi": hi})
+    if not items:
+        return records
+    _prompt = (
+        "Below are Indian student names. For each item, return the CORRECT Hindi (Devanagari) spelling of the person's full name. "
+        "'english' is the reliable name (read from capital-letter boxes). 'ocr_hindi' is a possibly wrong handwriting-OCR reading - "
+        "keep it if it is a valid spelling of the same name, otherwise correct it (fix matras, half letters, missing/extra letters). "
+        "If 'english' is empty, only clean up 'ocr_hindi'. Use standard Hindi spellings of common names "
+        "(e.g. PRATAP SINGH -> प्रताप सिंह). Do not add or drop any name part. Output Devanagari only.\n"
+        'Return ONLY JSON: {"rows":[{"i":<same i>,"hindi":"<Devanagari name>"}]}\n'
+        "Items: " + json.dumps(items, ensure_ascii=False)
+    )
+    res, err = p2_text_json(_prompt)
+    if err or not res:
+        return records
+    for row in res.get("rows", []):
+        try:
+            i = int(row.get("i"))
+            hi = p2_clean_hindi(row.get("hindi", ""))
+            if hi and 0 <= i < len(records):
+                records[i]["Applicant Name (Hindi)"] = hi
+        except Exception:
+            continue
+    return records
+
+
+def p2_ocr_form_image(data_url):
+    """Admission form ki photo se saare fields padhta hai. Return: (dict, error)."""
+    _keys = ", ".join(f'"{c}"' for c in P2_OCR_FIELDS)
+    _prompt = (
+        "This image is ONE filled-in college form: 'Application For Admission - Short Term Vocational / Skill Based Certificate Course' "
+        "(Govt. Kamla Raja Girls PG Autonomous College, Gwalior). The form is bilingual (Hindi + English) and may be handwritten.\n"
+        "Read the filled values and return them as JSON with EXACTLY these keys: " + _keys + ".\n"
+        "Rules:\n"
+        "- 'Category': the ONE ticked box among S.C., S.T., O.B.C., P.H., Mino, Gen. Return exactly that label, or \"\" if none is clearly ticked.\n"
+        "- 'Last Exam ...' fields come from the 'Mark of the last exam' table row (Year, Class, Obtained, Total, Percentage).\n"
+        "- 'Date of Birth' and 'Form Date' as DD/MM/YYYY.\n"
+        "- 'Applicant Name (English)': CAPITAL letters from the letter boxes, one letter per box, spaces between names.\n"
+        "- 'Applicant Name (Hindi)': the handwritten Devanagari name from the Hindi letter boxes. Read it letter by letter WITH every matra "
+        "(ा ि ी ु ू े ै ो ौ ं ँ ्) and conjunct, in correct Unicode. It is normally the SAME person name as the English name, so use the English "
+        "name as a cross-check: the Hindi must be a correct Devanagari spelling of that same name. Output Devanagari ONLY (no English letters, "
+        "no digits, no box lines or punctuation). If the handwriting is unclear, give the standard Devanagari spelling of the English name.\n"
+        "- 'Father Occupation Type' / 'Mother Occupation Type': 'Govt' or 'Non Govt' (whichever is indicated), else \"\".\n"
+        "- 'Mobile No.': digits only.\n"
+        "- Do NOT copy the printed labels; only the filled values. If a value is empty or you cannot read it with certainty use \"\" - never guess.\n"
+        'Return ONLY valid JSON, no markdown, in the shape {"rows":[{...}]} with exactly one object in rows.'
+    )
+    _rows, _err = None, None
+    if _p7_gemini_key():
+        _rows, _err = _p7_gemini_rows(data_url, _prompt)
+    else:
+        _key = None
+        try:
+            _key = st.secrets.get("ANTHROPIC_API_KEY")
+        except Exception:
+            _key = None
+        _key = _key or os.environ.get("ANTHROPIC_API_KEY")
+        if not _key:
+            return None, "फॉर्म की फोटो पढ़ने के लिए Streamlit Secrets में GEMINI_API_KEY (free, aistudio.google.com) या ANTHROPIC_API_KEY जोड़ें।"
+        try:
+            import anthropic
+        except Exception:
+            return None, "'anthropic' package install नहीं है — requirements.txt में anthropic जोड़ें।"
+        _m = re.match(r"data:(image/[A-Za-z0-9.+-]+);base64,(.*)", str(data_url), re.S)
+        if not _m:
+            return None, "Image पढ़ने लायक format में नहीं मिली।"
+        try:
+            _resp = anthropic.Anthropic(api_key=_key).messages.create(
+                model=F7_OCR_MODEL, max_tokens=4000,
+                messages=[{"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": _m.group(1), "data": _m.group(2)}},
+                    {"type": "text", "text": _prompt}]}])
+            _txt = "".join(getattr(_b, "text", "") for _b in _resp.content if getattr(_b, "type", "") == "text")
+            _a, _z = _txt.find("{"), _txt.rfind("}")
+            if _a < 0 or _z <= _a:
+                return None, "Image से फॉर्म नहीं पढ़ा जा सका।"
+            _rows = list(json.loads(_txt[_a:_z + 1]).get("rows", []))
+        except Exception as _e:
+            return None, f"Image पढ़ने में समस्या: {_e}"
+    if _err or not _rows:
+        return None, _err or "Image से फॉर्म नहीं पढ़ा जा सका।"
+    _r = _rows[0] if isinstance(_rows[0], dict) else {}
+    _out = {c: str(_r.get(c, "") or "").strip() for c in P2_OCR_FIELDS}
+    _out["Applied Certificate Course"], _out["Duration"] = p1_default_course_duration(_out.get("Applied Certificate Course"), _out.get("Duration"))
+    _out["Applicant Name (English)"] = _out["Applicant Name (English)"].upper()
+    _out["Applicant Name (Hindi)"] = p2_clean_hindi(_out["Applicant Name (Hindi)"])
+    _out["Mobile No."] = re.sub(r"\D", "", _out["Mobile No."])[-10:] if _out["Mobile No."] else ""
+    if not _out["Last Exam Percentage"]:
+        try:
+            _out["Last Exam Percentage"] = f"{float(_out['Last Exam Marks Obtained']) / float(_out['Last Exam Marks Total']) * 100:.2f}"
+        except Exception:
+            pass
+    # Percentage hamesha "xx.xx%" format me (photo se bina % ke aaye to % jod do)
+    _pc = _out["Last Exam Percentage"].replace("%", "").strip()
+    if re.fullmatch(r"\d+(\.\d+)?", _pc):
+        _out["Last Exam Percentage"] = f"{float(_pc):.2f}%"
+    return _out, None
+
+
+def find_logo_uri(*words):
+    """Repo/app folder me jis file ke naam me diye gaye sabhi words (aur 'logo') ho (jaise 'college logo.png') use data-URI banakar deta hai.
+    Na mile to "" (tab caller fallback use karta hai)."""
+    import base64 as _b64
+    _dirs = []
+    try:
+        _dirs.append(os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        pass
+    _dirs.append(os.getcwd())
+    _seen = set()
+    for _d in _dirs:
+        if _d in _seen or not os.path.isdir(_d):
+            continue
+        _seen.add(_d)
+        for _f in sorted(os.listdir(_d)):
+            _low = _f.lower()
+            _ext = os.path.splitext(_low)[1]
+            if "logo" in _low and all(_w in _low for _w in words) and _ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
+                try:
+                    with open(os.path.join(_d, _f), "rb") as _fh:
+                        _mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}[_ext]
+                        return f"data:{_mime};base64," + _b64.b64encode(_fh.read()).decode()
+                except Exception:
+                    continue
+    return ""
+
+
+def find_college_logo_uri():
+    return find_logo_uri("college")
+
+def find_short_term_logo_uri():
+    return find_logo_uri("short") or find_logo_uri("stcc") or find_logo_uri("krgc")
+
+def p3_build_report_pages(df_view, cols, logo_uri="", right_logo_uri=""):
+    """P3 ki list ke liye saaf A4-landscape report (HTML pages).
+    - Text wrap hota hai (shabd beech se nahi katte).
+    - Agar columns zyada hain to unhe kai "hisso" me baant diya jata hai; har hisse me Form No. + Naam saath rehta hai,
+      taaki har page par saari details padhne layak size me aayein.
+    - Har page par header + table header + footer (Part / Page x of y); aakhri page par signature line."""
+    import math as _math
+    _esc = _html_escape_lib.escape
+    PAGE_H, HEAD_H, FOOT_H, PAD = 728, 132, 26, 12
+    CAP = PAGE_H - HEAD_H - FOOT_H - PAD          # table ke liye bachi hui height (px)
+    SIGN_H = 56
+    LINE_H, CELL_PAD = 14, 10
+    SNO_W = 46
+    TOTAL_W = 1062 - SNO_W
+    CH = 6.9                                       # ek akshar ka andaza (px) — Hindi/English dono ke liye surakshit
+    # PDF/Print me ye columns nahi aate (Excel me rehte hain)
+    cols = [c for c in cols if c not in ("Entry Timestamp", "Place", "Form Date")]
+    # Course / Session / Duration header me likhe jate hain; sirf tab table me rakhte hain jab list me ek se zyada alag-alag value ho
+    def _uniq(col):
+        if col not in df_view.columns:
+            return []
+        seen = []
+        for v in df_view[col].astype(str).str.strip():
+            if v and v.lower() != "nan" and v not in seen:
+                seen.append(v)
+        return seen
+    _course_u, _sess_u, _dur_u = _uniq("Applied Certificate Course"), _uniq("Session"), _uniq("Duration")
+    # 🟢 Course / Duration khali ho to header me default dikhao (blank box nahi)
+    if not _course_u:
+        _course_u = [P1_DEFAULT_COURSE]
+    if not _dur_u:
+        _dur_u = [P1_DEFAULT_DURATION]
+    for _col, _u in (("Applied Certificate Course", _course_u), ("Session", _sess_u), ("Duration", _dur_u)):
+        if _col in cols and len(_u) <= 1:
+            cols.remove(_col)
+    def _join(u):
+        return ", ".join(u[:3]) + (f" +{len(u) - 3} और" if len(u) > 3 else "")
+    _chip_l = f'<div class="chip"><span>सत्र / Session</span><b>{_esc(_join(_sess_u))}</b></div>' if _sess_u else '<div class="chip empty"></div>'
+    _chip_r = f'<div class="chip"><span>अवधि / Duration</span><b>{_esc(_join(_dur_u))}</b></div>' if _dur_u else '<div class="chip empty"></div>'
+    _crs_mid = (f'<div class="crsbox"><span>सर्टिफिकेट कोर्स / Certificate Course</span><b>{_esc(_join(_course_u))}</b></div>'
+                if _course_u else '<div class="crsbox"></div>')
+    strip_html = f'<div class="strip">{_chip_l}{_crs_mid}{_chip_r}</div>'
+    if not cols:
+        cols = ["Form No."]
+    # 👩‍🎓 Naam + Pita + Mata ko ek hi column "Student Details" me jodo:
+    #    PRATAP (English, bold) / प्रताप (Hindi, bold) / पिता: नाम - काम (Govt) / माता: नाम - काम (Govt)
+    _STU = "Student Details"
+    _merge = ("Applicant Name (English)", "Applicant Name (Hindi)", "Father Name", "Father Occupation", "Father Occupation Type",
+              "Mother Name", "Mother Occupation", "Mother Occupation Type")
+    _hit = [c for c in cols if c in _merge]
+    rows_html = {}
+    if _hit:
+        _pos = min(cols.index(c) for c in _hit)
+        cols = [c for c in cols if c not in _merge]
+        cols.insert(_pos, _STU)
+    # 📝 Last exam ke saare columns (Year, Class, Obtained, Total, Percentage) ek hi column "Last Exam" me
+    _LEX = "Last Exam"
+    _lex_merge = ("Last Exam Year", "Last Exam Class", "Last Exam Marks Obtained", "Last Exam Marks Total", "Last Exam Percentage")
+    _hit2 = [c for c in cols if c in _lex_merge]
+    if _hit2:
+        _pos2 = min(cols.index(c) for c in _hit2)
+        cols = [c for c in cols if c not in _lex_merge]
+        cols.insert(_pos2, _LEX)
+    def _g(i, col):
+        return str(df_view[col].iloc[i]).strip() if col in df_view.columns and str(df_view[col].iloc[i]).strip().lower() != "nan" else ""
+    def _parent(i, label, nm, oc, tp):
+        """(plain, html): 'पिता नाम - Ram - Teacher (Govt)' — Govt/Non Govt bracket me."""
+        n, o, t = _g(i, nm), _g(i, oc), _g(i, tp)
+        if not (n or o or t):
+            return "", ""
+        body = " - ".join([x for x in (n, o) if x])
+        plain = f"{label} - {body}" + (f" ({t})" if t else "")
+        html_ = f"<span class='lb'>{_esc(label)} -</span> {_esc(body)}" + (f" <span class='tp'>({_esc(t)})</span>" if t else "")
+        return plain, html_
+    rows_all = {}
+    for c in cols:
+        if c == _STU:
+            plain, html_c = [], []
+            for i in range(len(df_view)):
+                en, hi = _g(i, "Applicant Name (English)"), _g(i, "Applicant Name (Hindi)")
+                fa_p, fa_h = _parent(i, "पिता नाम", "Father Name", "Father Occupation", "Father Occupation Type")
+                mo_p, mo_h = _parent(i, "माता नाम", "Mother Name", "Mother Occupation", "Mother Occupation Type")
+                name_p = en + (f" ({hi})" if hi and en else hi)
+                name_h = (f"<span class='en'>{_esc(en)}</span>" if en else "") + (f" <span class='hi'>({_esc(hi)})</span>" if hi and en else (f"<span class='hi'>{_esc(hi)}</span>" if hi else ""))
+                plain.append("\n".join([x for x in (name_p, fa_p, mo_p) if x]))
+                parts = []
+                if name_h: parts.append(f"<div class='nm'>{name_h}</div>")
+                if fa_h: parts.append(f"<div class='pr'>{fa_h}</div>")
+                if mo_h: parts.append(f"<div class='pr'>{mo_h}</div>")
+                html_c.append("".join(parts))
+            rows_all[c], rows_html[c] = plain, html_c
+        elif c == _LEX:
+            plain, html_c = [], []
+            for i in range(len(df_view)):
+                yr, cl = _g(i, "Last Exam Year"), _g(i, "Last Exam Class")
+                ob, tt, pc = _g(i, "Last Exam Marks Obtained"), _g(i, "Last Exam Marks Total"), _g(i, "Last Exam Percentage")
+                l1 = " · ".join([x for x in (cl, yr) if x])
+                l2 = (f"{ob} / {tt}" if (ob and tt) else (ob or tt))
+                pl = [x for x in (l1, (f"अंक {l2}" if l2 else ""), (f"{pc}" if pc else "")) if x]
+                plain.append("\n".join(pl))
+                ph = []
+                if l1: ph.append(f"<div class='le1'>{_esc(l1)}</div>")
+                if l2: ph.append(f"<div class='le2'><span class='lb'>अंक</span> {_esc(l2)}</div>")
+                if pc: ph.append(f"<div class='le3'>{_esc(pc)}</div>")
+                html_c.append("".join(ph))
+            rows_all[c], rows_html[c] = plain, html_c
+        else:
+            rows_all[c] = [str(v) for v in df_view[c].tolist()]
+            rows_html[c] = [_esc(v) for v in rows_all[c]]
+    n_rows = len(df_view)
+
+    def _want(c):                                  # column ki pasand ki chaudai (px)
+        longest = max([len(v) for v in rows_all[c]] + [0])
+        longest_word = max([len(w) for w in c.split()] + [3])
+        need_min = longest_word * CH + 14          # sabse lamba shabd na kate
+        for v in rows_all[c]:
+            for w in v.split():
+                need_min = max(need_min, min(len(w), 36) * CH + 14)
+        ideal = min(longest, 34) * CH + 14
+        return max(need_min, min(ideal, 260)), need_min
+
+    anchors = [c for c in ("Form No.", "Student Details", "Applicant Name (English)") if c in cols]
+    if not anchors:
+        anchors = cols[:1]
+    rest = [c for c in cols if c not in anchors]
+    groups = [rest]          # columns kabhi alag-alag part me nahi bantte — sab ek hi table me
+    n_groups = len(groups)
+
+    def _lines(text, w):
+        cpl = max(int((w - 12) / CH), 2)
+        total = 0
+        for part in str(text).split("\n"):
+            line, cnt = 0, 1
+            for word in part.split(" "):
+                wl = len(word)
+                if line == 0:
+                    line = wl
+                elif line + 1 + wl <= cpl:
+                    line += 1 + wl
+                else:
+                    cnt += 1; line = wl
+                if wl > cpl:
+                    cnt += _math.ceil(wl / cpl) - 1
+            total += cnt
+        return max(1, total)
+
+    # har hisse ke liye pages banao — pehle poori list EK page me fit karne ki koshish (font chhota karte hue)
+    built = []   # (group_cols, widths, pages(list of row index lists), head_h, row_h)
+    FS_STEPS = [10.5, 10, 9.5, 9, 8.5, 8, 7.5, 7, 6.5]
+    fs = FS_STEPS[0]
+    for g in groups:
+        gcols = anchors + g
+        for fs in FS_STEPS:
+            CH = fs * 0.60
+            LINE_H = round(fs * 1.33)
+            CELL_PAD = round(fs * 0.95)
+            want = [_want(c)[0] for c in gcols]
+            scale = TOTAL_W / sum(want)
+            widths = [w * scale for w in want] if scale >= 1 else [_want(c)[1] * (TOTAL_W / sum(_want(x)[1] for x in gcols)) for c in gcols]
+            head_h = max(_lines(c, widths[j]) for j, c in enumerate(gcols)) * LINE_H + CELL_PAD + 2
+            row_h = [max(_lines(rows_all[c][i], widths[j]) for j, c in enumerate(gcols)) * LINE_H + CELL_PAD for i in range(n_rows)]
+            if head_h + sum(row_h) + SIGN_H <= CAP:
+                break                                 # sab ek page me aa gaya
+        pages, cp, used = [], [], head_h
+        for i, h in enumerate(row_h):
+            if cp and used + h > CAP:
+                pages.append(cp); cp, used = [], head_h
+            cp.append(i); used += h
+        if cp:
+            pages.append(cp)
+        if not pages:
+            pages = [[]]
+        built.append((gcols, widths, pages, head_h, row_h))
+    # aakhri hisse ke aakhri page par signature ki jagah chahiye
+    gcols, widths, pages, head_h, row_h = built[-1]
+    if len(pages) > 1:
+        # rows kai pages me jaa rahi hon aur aakhri page par signature ki jagah na bache -> pichhle page ki aakhri row(s) aage le aao
+        while len(pages[-2]) > 1 and head_h + sum(row_h[i] for i in pages[-1]) + SIGN_H > CAP:
+            pages[-1].insert(0, pages[-2].pop())
+    n_pages = sum(len(bg[2]) for bg in built)
+    now = pd.Timestamp.now().strftime("%d/%m/%Y %H:%M")
+    logo_html = f'<img class="logo" src="{logo_uri}">' if logo_uri else '<div class="logo ph">🏛️</div>'
+    right_logo_html = f'<img class="logo" src="{right_logo_uri}">' if right_logo_uri else '<div class="logo" style="border:none"></div>'
+    out, pno = [], 0
+    for gi, (gcols, widths, pages, head_h, row_h) in enumerate(built):
+        colgroup = f'<col style="width:{SNO_W}px">' + "".join(f'<col style="width:{w:.1f}px">' for w in widths)
+        thead = "<thead><tr><th class='c'>S.No.</th>" + "".join(f"<th>{_esc('विद्यार्थी / Student (नाम · पिता · माता)' if c == _STU else ('पिछली परीक्षा / Last Exam' if c == _LEX else c))}</th>" for c in gcols) + "</tr></thead>"
+        for pi, idxs in enumerate(pages):
+            pno += 1
+            body = "".join(
+                "<tr><td class='c'>" + str(i + 1) + "</td>" + "".join(f"<td>{rows_html[c][i]}</td>" for c in gcols) + "</tr>" for i in idxs
+            )
+            table = f'<table><colgroup>{colgroup}</colgroup>{thead}<tbody>{body}</tbody></table>' if idxs else ""
+            sign = ""
+            if pno == n_pages:
+                sign = ('<div class="sign"><div>तैयार करने वाला / Prepared By</div><div>जाँचकर्ता / Verified By</div>'
+                        '<div>प्राचार्य / Principal</div></div>')
+            part = f" — Part {gi + 1} of {n_groups}" if n_groups > 1 else ""
+            out.append(
+                f'<div class="pg">'
+                f'<div class="hd">{logo_html}<div class="ttl">'
+                f'<div class="hi">शासकीय कमलाराजा कन्या स्नातकोत्तर स्वशासी महाविद्यालय ग्वालियर (म.प्र.)</div>'
+                f'<div class="en">Govt. Kamla Raja Girls Post Graduate Autonomous College, Gwalior (M.P.)</div>'
+                f'<div class="sub">Short Term Vocational / Skill Based Certificate Course — Admission Form Entries</div></div>'
+                f'{right_logo_html}</div>'
+                f'{strip_html}'
+                f'<div class="bd">{table}</div>{sign}'
+                f'<div class="ft"><span>Admission Form Entries{part} &nbsp;•&nbsp; कुल / Total: {n_rows} &nbsp;•&nbsp; {now}</span><span>Page {pno} of {n_pages}</span></div>'
+                f'</div>'
+            )
+    css = """
+ *{box-sizing:border-box;}
+ .pg{width:1062px;height:%dpx;position:relative;background:#fff;color:#111;overflow:hidden;
+     font-family:Arial,'Segoe UI',Roboto,'Noto Sans Devanagari','Nirmala UI','Mangal',sans-serif;page-break-after:always;break-after:page;}
+ .pg:last-child{page-break-after:auto;break-after:auto;}
+ .hd{height:84px;display:flex;align-items:center;gap:14px;padding:4px 4px 6px 4px;}
+ .logo{width:68px;height:68px;object-fit:contain;flex-shrink:0;border-radius:10px;border:1.5px solid #C9973F;background:#fff;}
+ .logo.ph{display:flex;align-items:center;justify-content:center;font-size:30px;}
+ .ttl{flex:1;text-align:center;}
+ .hi{font-size:17px;font-weight:700;color:#0F2A4A;line-height:1.25;}
+ .en{font-size:12.5px;font-weight:700;color:#A97A25;margin-top:1px;}
+ .sub{font-size:11px;color:#555;margin-top:3px;}
+ .strip{height:40px;margin-top:2px;display:flex;align-items:stretch;gap:10px;}
+ .chip{width:190px;border:1px solid #E3D2A8;background:#FBF6E9;border-radius:8px;display:flex;flex-direction:column;justify-content:center;align-items:center;line-height:1.25;}
+ .chip.empty{visibility:hidden;}
+ .chip span{font-size:9.5px;color:#8A6A24;}
+ .chip b{font-size:13px;color:#0F2A4A;}
+ .crsbox{flex:1;border-radius:8px;background:linear-gradient(90deg,#0F2A4A,#1B4170);display:flex;flex-direction:column;justify-content:center;align-items:center;line-height:1.25;box-shadow:0 1px 0 #C9973F;}
+ .crsbox span{font-size:9.5px;color:#E9C989;}
+ .crsbox b{font-size:16px;color:#fff;}
+ .bd{padding-top:10px;}
+ table{border-collapse:separate;border-spacing:0;width:100%%;table-layout:fixed;font-size:%.1fpx;line-height:%dpx;border:1px solid #C9D3E0;border-radius:6px;overflow:hidden;}
+ th{background:#0F2A4A;color:#fff;font-weight:700;text-align:left;padding:5px 6px;border-right:1px solid #2A4A74;border-bottom:2px solid #C9973F;vertical-align:middle;white-space:normal;word-break:normal;overflow-wrap:normal;}
+ td{padding:5px 6px;border-right:1px solid #DDE4EE;border-bottom:1px solid #DDE4EE;vertical-align:top;white-space:normal;word-break:normal;overflow-wrap:normal;}
+ th:last-child,td:last-child{border-right:none;}
+ .nm{font-size:%.1fpx;color:#0F2A4A;}
+ .nm .en{font-weight:700;font-size:%.1fpx;color:#0F2A4A;margin:0;}
+ .nm .hi{font-weight:700;font-size:%.1fpx;color:#333;line-height:inherit;}
+ .pr{color:#222;margin-top:1px;}
+ .le1{font-weight:700;color:#0F2A4A;}
+ .le2{color:#222;margin-top:1px;}
+ .le2 .lb{color:#8A6A24;font-weight:700;}
+ .le3{display:inline-block;margin-top:2px;padding:0 6px;border-radius:9px;background:#E8F0FA;color:#0F2A4A;font-weight:700;border:1px solid #C5D5EA;}
+ .pr .lb{color:#8A6A24;font-weight:700;}
+ .pr .tp{color:#0F2A4A;font-weight:700;}
+ tbody tr:nth-child(even) td{background:#F6F8FC;}
+ th.c,td.c{text-align:center;}
+ .sign{position:absolute;left:0;right:0;bottom:%dpx;display:flex;justify-content:space-between;padding:0 30px;font-size:11px;color:#333;}
+ .sign div{border-top:1px solid #333;padding-top:4px;width:230px;text-align:center;}
+ .ft{position:absolute;left:0;right:0;bottom:0;height:%dpx;border-top:1px solid #C9D3E0;display:flex;justify-content:space-between;align-items:center;font-size:10px;color:#666;padding:0 4px;}
+""" % (PAGE_H, fs, LINE_H, fs + 1, fs + 1, fs + 1, FOOT_H + 6, FOOT_H)
+    return css, "".join(out)
+
+# ==========================================================
+# 🛑स्टेप 5: सुरक्षित लॉगिन ऑथेंटिकेशन गेटवे (Bold Mantra & Shadow Border Added)
+# ==========================================================
+if st.session_state.user_role is None:
+    show_header = st.session_state.pre_login_config.get("show_header_text", True)
+    mantra = st.session_state.pre_login_config.get("header_mantra", "ॐ श्री गुरवे नमः")
+    sys_title = st.session_state.pre_login_config.get("system_title", "Permanent Shared Live Database System")
+    logo_file_path = st.session_state.pre_login_config.get("logo_path", "logo pratap.png")
+    logo_w = st.session_state.pre_login_config.get("logo_width", 110)
+    logo_h = st.session_state.pre_login_config.get("logo_height", 110)
+    logo_fit = st.session_state.pre_login_config.get("logo_fit_mode", "contain")
+    mantra_font_px = int(st.session_state.pre_login_config.get("header_mantra_font_size", 24))  # 🟢 FONT SIZE OPTION
+    title_font_px = int(st.session_state.pre_login_config.get("header_title_font_size", 32))    # 🟢 FONT SIZE OPTION
+    
+    if show_header:
+        img_base64 = get_image_base64(logo_file_path)
+        
+        # 🎨 यहाँ लोगो पर 'box-shadow' बॉर्डर और मंत्र को 'font-weight: bold' किया गया है
+        header_html = f"""
+        <div style="display: flex; align-items: center; gap: 20px; margin-bottom: 20px; font-family: 'Poppins','Inter',sans-serif; background: linear-gradient(135deg, #FFFFFF 0%, #F5F7FA 100%); border: 1px solid #DCE3EC; border-radius: 12px; padding: 16px 20px;">
+            <div style="flex-shrink: 0; width: {logo_w}px; height: {logo_h}px; display: flex; align-items: center; justify-content: center; overflow: hidden; border-radius: 10px; box-shadow: 0 4px 12px rgba(15,42,74,0.18); border: 2px solid #C9973F;">
+                {"<img src='" + img_base64 + "' style='width: 100%; height: 100%; object-fit: " + logo_fit + "; display: block;'>" if img_base64 else "<h1 style='margin: 0;'>🏛️</h1>"}
+            </div>
+            <div style="display: flex; flex-direction: column; justify-content: center;">
+                <h3 style="margin: 0 !important; padding: 0 !important; color: #A97A25; font-weight: 700 !important; font-size: {mantra_font_px}px; letter-spacing: 0.5px;">{mantra}</h3>
+                <h1 style="margin: 5px 0 0 0 !important; padding: 0 !important; color: #0F2A4A; font-size: {title_font_px}px; font-weight: 700; border: none !important;">{sys_title}</h1>
+            </div>
+        </div>
+        <hr style="margin-top: 10px; margin-bottom: 25px; border: 0; border-top: 1px solid #DCE3EC;">
+        """
+        st.markdown(header_html, unsafe_allow_html=True)
+
+    # 📢 कॉलेज सूचना पटल (Official Notice Board)
+    # 🟢 FIX: ab har line ke andar agar koi link (http/https/www) hai to use HTML-escape karne
+    # ke baad clickable <a> tag me convert kar dete hain — Notice Board par click/touch karte hi
+    # user seedhe us link ke page par (naye tab me) pahunch jaayega.
+    formatted_notice = "".join([f"<p>{linkify_notice_line(line.strip())}</p>" for line in st.session_state.notice_text.split('\n') if line.strip()])
+    st.markdown(f"""
+        <div class="notice-board">
+            <div class="notice-title">📢 कॉलेज सूचना पटल (Official Notice Board)</div>
+            {formatted_notice}
+        </div>
+    """, unsafe_allow_html=True)
+
+    # ==========================================================
+    # 📚 STUDENT SYLLABUS LOOKUP (बिना लॉगिन के, Desk Board पर ही)
+    # P12 (Admin) me jo Subject + Year ke hisab se Syllabus File/Link
+    # save ki jaati hai, wahi yahan student khud Subject aur Year
+    # chunkar dekh/download kar sakta hai — koi login nahi chahiye.
+    # ==========================================================
+    _p_syllabus_data = load_syllabus_data()
+    # 🟢 Fix: "__mode__" sirf Year/Semester mode yaad rakhne wali internal key hai (koi
+    # asli Syllabus entry nahi) — isliye is akeli key ke aadhar par Subject ko "Syllabus
+    # available" mat maano, warna khaali Subject bhi list me dikhne lagega.
+    _p_syllabus_subjects = sorted([
+        s for s, yrs in _p_syllabus_data.items()
+        if any(k != "__mode__" for k in yrs)
+    ])
+    if _p_syllabus_subjects:
+        st.markdown("---")
+        st.markdown("### 📚 अपना Syllabus देखें (Check Your Syllabus)")
+        st.caption("नीचे अपना Subject और Year/Semester चुनें — Syllabus File या Link तुरंत यहीं मिल जाएगी।")
+
+        _p_col_subj, _p_col_year = st.columns(2)
+        with _p_col_subj:
+            _p_sel_subject = st.selectbox(
+                "📘 अपना Subject चुनें:",
+                options=_p_syllabus_subjects,
+                key="p_public_syllabus_subject_select"
+            )
+        with _p_col_year:
+            # 🟢 नया: Subject ya to Year-wise (SYLLABUS_YEAR_OPTIONS) ya Semester-wise
+            # (SYLLABUS_SEM_OPTIONS — जैसे PG के 2 Year = 4 Semester) मोड में सेव हुआ हो सकता
+            # है, इसलिए दोनों लिस्ट में से जो भी इस Subject में असल में मौजूद हैं वही दिखाएँ।
+            _p_subj_years_available = [
+                y for y in (SYLLABUS_YEAR_OPTIONS + SYLLABUS_SEM_OPTIONS)
+                if y in _p_syllabus_data.get(_p_sel_subject, {})
+            ]
+            if _p_subj_years_available:
+                _p_sel_year = st.selectbox(
+                    "🗓️ अपना Year/Semester चुनें:",
+                    options=_p_subj_years_available,
+                    key="p_public_syllabus_year_select"
+                )
+            else:
+                _p_sel_year = None
+                st.info("इस Subject के लिए अभी किसी भी Year/Semester की Syllabus उपलब्ध नहीं है।")
+
+        if _p_sel_year:
+            _p_result = _p_syllabus_data.get(_p_sel_subject, {}).get(_p_sel_year, {})
+            if _p_result.get("type") == "file" and _p_result.get("value") and os.path.exists(_p_result["value"]):
+                st.success(f"✅ **{_p_sel_subject} — {_p_sel_year}** की Syllabus मिल गई!")
+                try:
+                    with open(_p_result["value"], "rb") as _p_fh:
+                        st.download_button(
+                            "⬇️ Syllabus Download करें",
+                            data=_p_fh.read(),
+                            file_name=_p_result.get("file_name", os.path.basename(_p_result["value"])),
+                            key="p_public_syllabus_download_btn",
+                            use_container_width=True,
+                            type="primary"
+                        )
+                except Exception:
+                    st.error("⚠️ फ़ाइल पढ़ने में समस्या आई — कृपया एडमिन से संपर्क करें।")
+            elif _p_result.get("type") == "link" and _p_result.get("value"):
+                st.success(f"✅ **{_p_sel_subject} — {_p_sel_year}** की Syllabus मिल गई!")
+                st.markdown(
+                    f'<a href="{_p_result["value"]}" target="_blank" rel="noopener noreferrer" '
+                    f'style="display:inline-block; padding:10px 18px; background:linear-gradient(135deg,#A97A25,#C9973F); color:white; '
+                    f'border-radius:8px; text-decoration:none; font-weight:600; box-shadow:0 3px 10px rgba(201,151,63,0.35);">🔗 Syllabus खोलें (नए टैब में)</a>',
+                    unsafe_allow_html=True
+                )
+            else:
+                st.info("इस Subject/Year के लिए अभी Syllabus उपलब्ध नहीं है।")
+
+    if not st.session_state.show_login_form:
+        if st.button("🔐 Click Here to Open Secure Login System", type="primary", use_container_width=True):
+            st.session_state.show_login_form = True
+            st.rerun()
+            
+    if st.session_state.show_login_form:
+        st.markdown("---")
+        st.subheader("🔒 Enter Secure Gateway Credentials")
+        col_l1, col_l2 = st.columns(2)
+        
+        with col_l1:
+            user_list_options = list(st.session_state.credentials.keys())
+            def get_lbl(uid): return st.session_state.credentials[uid].get("label", uid)
+            user_input = st.selectbox("👤 Select Your User ID / Panel Account:", options=user_list_options, format_func=get_lbl)
+            
+        with col_l2:
+            password_input = st.text_input("🔑 Enter Secure Password:", type="password")
+            
+        c_btn1, c_btn2 = st.columns(2)
+        with c_btn1:
+            if st.button("🔓 Verify & Access System", type="primary", use_container_width=True):
+                if user_input in st.session_state.credentials and st.session_state.credentials[user_input]["password"] == password_input:
+                    st.session_state.user_role = st.session_state.credentials[user_input]["role"]
+                    st.session_state.logged_username = user_input
+                    st.session_state.show_login_form = False
+                    st.success("✅ क्रेडेंशियल स्वीकृत! पैनल में प्रवेश किया जा रहा है...")
+                    st.rerun()
+                else:
+                    st.error("❌ गलत पासवर्ड दर्ज किया गया है!")
+                    
+        with c_btn2:
+            if st.button("❌ Close Login Windows", type="secondary", use_container_width=True):
+                st.session_state.show_login_form = False
+                st.rerun()
+
+# ==========================================================
+# 🧭 स्टेप 6: पोस्ट-लॉगिन वर्कस्पेस और पैनल राउटिंग इंजन
+# ==========================================================
+else:
+    role = st.session_state.user_role
+    username = st.session_state.logged_username
+    
+    # 🏛️ हर पैनल के ऊपर भी इमेज जैसा हॉरिजॉन्टल हेडर दिखाएं
+    show_header = st.session_state.pre_login_config.get("show_header_text", True)
+    mantra = st.session_state.pre_login_config.get("header_mantra", "ॐ श्री गुरवे नमः")
+    sys_title = st.session_state.pre_login_config.get("system_title", "Permanent Shared Live Database System")
+    logo_file_path = st.session_state.pre_login_config.get("logo_path", "logo pratap.png")
+    logo_w = st.session_state.pre_login_config.get("logo_width", 110)
+    logo_h = st.session_state.pre_login_config.get("logo_height", 110)
+    logo_fit = st.session_state.pre_login_config.get("logo_fit_mode", "contain")
+    # 🟢 FONT SIZE OPTION: panel ke andar header thoda chhota rehta hai, isliye yahan
+    # Part-2 me set kiye gaye size ka ~75% le rahe hain (login page jaisa bada nahi, lekin
+    # ratio bana rehta hai — jitna bada Mantra/Title font Part-2 me set karoge, utna hi
+    # yahan bhi proportionally bada/chhota dikhega).
+    mantra_font_px = max(10, int(round(int(st.session_state.pre_login_config.get("header_mantra_font_size", 24)) * 0.75)))
+    title_font_px = max(10, int(round(int(st.session_state.pre_login_config.get("header_title_font_size", 32)) * 0.75)))
+    
+    if show_header:
+        img_base64 = get_image_base64(logo_file_path)
+        
+        # 🎨 पैनल के अंदर प्रीमियम शैडो बॉर्डर और बोल्ड लुक
+        panel_header_html = f"""
+        <div class="print-hide" style="display: flex; align-items: center; gap: 15px; margin-bottom: 15px; font-family: 'Poppins','Inter',sans-serif; background: linear-gradient(135deg, #FFFFFF 0%, #F5F7FA 100%); border: 1px solid #DCE3EC; border-radius: 10px; padding: 12px 16px;">
+            <div style="flex-shrink: 0; width: {logo_w}px; height: {logo_h}px; display: flex; align-items: center; justify-content: center; overflow: hidden; border-radius: 8px; box-shadow: 0 3px 8px rgba(15,42,74,0.15); border: 2px solid #C9973F;">
+                {"<img src='" + img_base64 + "' style='width: 100%; height: 100%; object-fit: " + logo_fit + "; display: block;'>" if img_base64 else "<h2 style='margin: 0;'>🏛️</h2>"}
+            </div>
+            <div style="display: flex; flex-direction: column; justify-content: center;">
+                <h4 style="margin: 0 !important; padding: 0 !important; color: #A97A25; font-weight: 700 !important; font-size: {mantra_font_px}px;">{mantra}</h4>
+                <h2 style="margin: 3px 0 0 0 !important; padding: 0 !important; color: #0F2A4A; font-size: {title_font_px}px; font-weight: 700; border: none !important;">{sys_title}</h2>
+            </div>
+        </div>
+        <div class="print-hide"><hr style="margin-top: 5px; margin-bottom: 15px; border: 0; border-top: 1px solid #DCE3EC;"></div>
+        """
+        st.markdown(panel_header_html, unsafe_allow_html=True)
+
+    # 🚪 सक्रिय सत्र और लॉगआउट ब्लॉक
+    st.markdown('<div class="print-hide">', unsafe_allow_html=True)
+    col_top1, col_top2 = st.columns(2)
+    with col_top1:
+        st.success(f"🔑 सक्रिय सत्र: {username.upper()} | भूमिका अधिकार: {role.upper()}")
+    with col_top2:
+        if st.button("🔒 Secure Logout / Exit System", type="primary", use_container_width=True):
+            st.session_state.user_role = None
+            st.session_state.logged_username = None
+            st.session_state.cce_foil_generated = False
+            st.rerun()
+    st.markdown('</div>', unsafe_allow_html=True)
+    st.markdown("---")
+
+    allowed_panels = list(DEFAULT_PANELS.keys()) if role == "full_admin" else []
+
+    active_tabs_names = [f"{p} : {get_panel_title(p)}" for p in allowed_panels if not st.session_state.get(f"hide_panel_{p}", False) or role == "full_admin"]
+    
+    if not active_tabs_names:
+        st.warning("⚠️ वर्तमान में आपकी भूमिका के लिए कोई भी पैनल एक्टिव नहीं किया गया है।")
+    else:
+        _hidden_n = sum(1 for p in allowed_panels if st.session_state.get(f"hide_panel_{p}", False))
+        _initial = (username[:1] or "U").upper()
+        # 🖼️ Sidebar avatar me ab letter ki jagah Pratap logo (wahi logo jo header me lagta hai)
+        _nav_logo_uri = get_image_base64(st.session_state.pre_login_config.get("logo_path", "logo pratap.png"))
+        if _nav_logo_uri:
+            _avatar_html = f'<div class="pgnav-avatar has-logo"><img src="{_nav_logo_uri}" alt="logo"></div>'
+        else:
+            _avatar_html = f'<div class="pgnav-avatar">{_initial}</div>'
+        st.sidebar.markdown(
+            f"""
+            <div class="pgnav-user">
+                {_avatar_html}
+                <div class="pgnav-user-text">
+                    <div class="pgnav-uname">{username.upper()}</div>
+                    <div class="pgnav-role">{role.replace('_',' ').upper()}</div>
+                </div>
+                <div class="pgnav-count" title="Active modules">{len(active_tabs_names)}</div>
+            </div>
+            <div class="pgnav-section">MODULES{f' &nbsp;·&nbsp; {_hidden_n} hidden' if _hidden_n else ''}</div>
+            """,
+            unsafe_allow_html=True
+        )
+        _nav_options = list(active_tabs_names)
+
+        def _nav_fmt(opt):
+            _pid, _ttl = opt.split(" : ", 1)
+            _h = " 🙈" if st.session_state.get(f"hide_panel_{_pid}", False) else ""
+            return f"{panel_icon(_pid)}  **{_pid}**  ·  {_ttl}{_h}"
+
+        st.sidebar.markdown(
+            """<style>
+            /* ===== 🧭 PREMIUM SIDEBAR NAV ===== */
+            [data-testid="stSidebar"] .st-key-main_nav_choice > label,
+            [data-testid="stSidebar"] .st-key-main_nav_choice [data-testid="stWidgetLabel"]{display:none !important;}
+            .pgnav-user{display:flex;align-items:center;gap:11px;padding:12px;margin-bottom:14px;
+                background:linear-gradient(135deg,rgba(255,255,255,.10),rgba(255,255,255,.04));
+                border:1px solid rgba(233,201,137,.30);border-radius:14px;box-shadow:0 4px 14px rgba(0,0,0,.25);}
+            .pgnav-avatar{width:42px;height:42px;border-radius:12px;flex-shrink:0;display:flex;align-items:center;justify-content:center;
+                font:700 19px 'Poppins',sans-serif;color:#0F2A4A !important;background:linear-gradient(135deg,#E9C989,#C9973F);
+                box-shadow:0 2px 8px rgba(201,151,63,.45);}
+            .pgnav-avatar.has-logo{width:54px;height:54px;background:transparent !important;padding:0;overflow:hidden;border:2px solid #C9973F;box-shadow:0 3px 10px rgba(0,0,0,.45);}
+            .pgnav-avatar.has-logo img{width:100%;height:100%;object-fit:cover;display:block;border-radius:0;}
+            .pgnav-user-text{flex:1;min-width:0;line-height:1.25;}
+            .pgnav-uname{font:700 13.5px 'Poppins',sans-serif;color:#fff !important;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+            .pgnav-role{display:inline-block;margin-top:3px;padding:1px 8px;border-radius:20px;font:600 9.5px 'Inter',sans-serif;
+                letter-spacing:.8px;color:#E9C989 !important;background:rgba(201,151,63,.18);border:1px solid rgba(233,201,137,.35);}
+            .pgnav-count{min-width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+                font:700 12px 'Inter',sans-serif;color:#0F2A4A !important;background:#E9C989;}
+            .pgnav-section{font:700 10.5px 'Inter',sans-serif;letter-spacing:2px;color:rgba(233,201,137,.75) !important;
+                margin:4px 4px 6px;padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,.12);}
+
+            [data-testid="stSidebar"] div[role="radiogroup"]{gap:6px !important;margin-top:2px !important;}
+            [data-testid="stSidebar"] div[role="radiogroup"] label{
+                position:relative;background:transparent !important;border:1px solid transparent !important;
+                border-radius:12px !important;padding:11px 14px 11px 18px !important;overflow:hidden;
+                transition:all .18s ease !important;}
+            [data-testid="stSidebar"] div[role="radiogroup"] label::before{content:"";position:absolute;left:0;top:20%;bottom:20%;width:3px;
+                border-radius:0 3px 3px 0;background:#E9C989;opacity:0;transform:scaleY(.3);transition:all .18s ease;}
+            [data-testid="stSidebar"] div[role="radiogroup"] label:hover{
+                background:rgba(255,255,255,.08) !important;border-color:rgba(233,201,137,.35) !important;transform:translateX(3px);}
+            [data-testid="stSidebar"] div[role="radiogroup"] label:hover::before{opacity:.7;transform:scaleY(1);}
+            [data-testid="stSidebar"] div[role="radiogroup"] label p{font:500 14px 'Inter',sans-serif !important;color:rgba(242,245,250,.88) !important;margin:0 !important;}
+            [data-testid="stSidebar"] div[role="radiogroup"] label p strong{
+                display:inline-block;padding:1px 7px;border-radius:6px;font:700 11px 'Poppins',sans-serif;letter-spacing:.4px;
+                background:rgba(255,255,255,.12);color:#E9C989 !important;margin-right:2px;}
+            [data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked){
+                background:linear-gradient(135deg,#E9C989 0%,#C9973F 100%) !important;border-color:#F3DDAA !important;
+                box-shadow:0 6px 18px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.45) !important;transform:translateX(4px);}
+            [data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked)::before{opacity:0;}
+            [data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) p{color:#0F2A4A !important;font-weight:700 !important;}
+            [data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) p strong{background:#0F2A4A;color:#E9C989 !important;}
+
+            /* ===== 🪧 PANEL HERO BANNER ===== */
+            .pg-hero{position:relative;overflow:hidden;display:flex;align-items:center;gap:18px;padding:20px 24px;margin:4px 0 22px;
+                border-radius:18px;color:#fff;background:linear-gradient(120deg,#0F2A4A 0%,#1D4A7A 60%,#2A63A0 100%);
+                box-shadow:0 10px 30px rgba(15,42,74,.28);}
+            .pg-hero::after{content:"";position:absolute;right:-60px;top:-60px;width:220px;height:220px;border-radius:50%;
+                background:radial-gradient(circle,rgba(233,201,137,.45),rgba(233,201,137,0) 70%);}
+            .pg-hero::before{content:"";position:absolute;left:0;bottom:0;height:4px;width:100%;
+                background:linear-gradient(90deg,#C9973F,#E9C989,rgba(233,201,137,0));}
+            .pg-hero-icon{flex-shrink:0;width:62px;height:62px;border-radius:16px;display:flex;align-items:center;justify-content:center;
+                font-size:30px;background:rgba(255,255,255,.14);border:1px solid rgba(233,201,137,.55);backdrop-filter:blur(4px);
+                box-shadow:inset 0 1px 0 rgba(255,255,255,.3);}
+            .pg-hero-body{position:relative;z-index:1;min-width:0;}
+            .pg-hero-badge{display:inline-block;padding:2px 11px;border-radius:20px;margin-bottom:6px;
+                font:700 11px 'Poppins',sans-serif;letter-spacing:1.5px;color:#0F2A4A;background:linear-gradient(135deg,#E9C989,#C9973F);}
+            .pg-hero-title{font:700 24px 'Poppins',sans-serif;line-height:1.2;color:#fff;margin:0;}
+            .pg-hero-desc{font:400 13.5px 'Inter',sans-serif;color:rgba(255,255,255,.78);margin-top:4px;}
+            @media(max-width:640px){.pg-hero{padding:14px;gap:12px}.pg-hero-icon{width:46px;height:46px;font-size:22px}.pg-hero-title{font-size:18px}}
+
+            /* panel ke andar section headings thode halke, banner ko hi main title rehne do */
+            div[data-testid="stMainBlockContainer"] h2,.main .block-container h2{font-size:1.35rem !important;}
+
+            /* ===== 🚧 EMPTY-STATE CARD ===== */
+            .pg-empty{text-align:center;padding:54px 24px;border:2px dashed #C9D4E3;border-radius:18px;
+                background:linear-gradient(180deg,#fff,#F5F7FA);}
+            .pg-empty-ic{font-size:46px;margin-bottom:8px;}
+            .pg-empty h3{margin:0 0 6px !important;border:none !important;}
+            .pg-empty p{color:#5B6B80;margin:0;}
+            </style>""",
+            unsafe_allow_html=True,
+        )
+        selected_tab_ui = st.sidebar.radio("🧭 Navigate Active Modules:", options=_nav_options, key="main_nav_choice", format_func=_nav_fmt, label_visibility="collapsed")
+        current_panel_id = selected_tab_ui.split(" : ")[0]
+
+        st.markdown(
+            f"""<div class="pg-hero print-hide">
+                <div class="pg-hero-icon">{panel_icon(current_panel_id)}</div>
+                <div class="pg-hero-body">
+                    <span class="pg-hero-badge">MODULE {current_panel_id}</span>
+                    <div class="pg-hero-title">{get_panel_title(current_panel_id)}</div>
+                    <div class="pg-hero-desc">{panel_desc(current_panel_id)}</div>
+                </div>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+
+        # ----------------------------------------------------------------------
+        # P1: ADMISSION FORM DATA ENTRY
+        # ----------------------------------------------------------------------
+        if current_panel_id == "P1":
+            st.header(f"📝 {get_panel_title('P1')} (Application For Admission — Data Entry)")
+            st.caption("Short Term Vocational / Skill Based Certificate Course ke form ka data yahan bharein. Save hone par P3 ke Excel me apne aap judta hai.")
+            _p1_df = p1_form_load()
+            _p1_msg = st.session_state.pop("p1_saved_msg", None)
+            if _p1_msg:
+                st.success(_p1_msg)
+            _p1_cats = ["S.C.", "S.T.", "O.B.C.", "P.H.", "Mino", "Gen."]
+
+            # 🔁 Form save hone ke baad saare fields khali karne ke liye har baar naya "round" number (widget keys me judta hai)
+            _n = st.session_state.get("p1_form_round", 0)
+            _k = lambda name: f"p1_{name}_{_n}"
+
+            f1, f2, f3 = st.columns(3)
+            p1_form_no = f1.text_input("फॉर्म नं. / Form No. *", value=p1_next_form_no(_p1_df), key=_k("form_no"), help="अपने आप अगला नंबर (LAW001, LAW002…) भर जाता है; चाहें तो बदल सकते हैं।")
+            p1_session = f2.text_input("सत्र / Session", placeholder="जैसे 2026-27", key=_k("session"))
+            p1_class_study = f3.text_input("अध्ययनरत कक्षा / Class Studying", key=_k("class_study"))
+            p1_category = st.radio("संवर्ग / Category", _p1_cats, horizontal=True, index=None, key=_k("category"))
+
+            st.markdown("**विगत परीक्षा के प्राप्तांक / Mark of the last exam**")
+            m1, m2, m3, m4, m5 = st.columns(5)
+            p1_ex_year = m1.text_input("वर्ष / Year", key=_k("ex_year"))
+            p1_ex_class = m2.text_input("कक्षा / Class", key=_k("ex_class"))
+            p1_ex_obt = m3.text_input("प्राप्तांक / Obtained", key=_k("ex_obt"))
+            p1_ex_tot = m4.text_input("पूर्णांक / Total", key=_k("ex_tot"))
+            # 🧮 Percentage = Obtained ÷ Total × 100 — Obtained/Total bharte hi khud nikal jata hai
+            try:
+                _o, _t = float(p1_ex_obt.strip()), float(p1_ex_tot.strip())
+                p1_ex_pct = f"{_o / _t * 100:.2f}%" if _t > 0 else ""
+            except Exception:
+                p1_ex_pct = ""
+            m5.text_input("प्रतिशत / Percentage (auto)", value=p1_ex_pct, disabled=True,
+                          key=_k("ex_pct_" + (p1_ex_pct or "blank")), help="Obtained ÷ Total × 100 — अपने आप निकलता है।")
+
+            c1, c2 = st.columns([3, 1])
+            p1_course = c1.text_input("आवेदित सर्टिफिकेट कोर्स का नाम / Name of Applied Certificate Course", key=_k("course"),
+                                       placeholder=P1_DEFAULT_COURSE, help="खाली छोड़ेंगे तो Save पर यही नाम अपने आप लग जाएगा।")
+            p1_duration = c2.text_input("अवधि / Duration", key=_k("duration"),
+                                        placeholder=P1_DEFAULT_DURATION, help="खाली छोड़ेंगे तो Save पर यही अवधि अपने आप लग जाएगी।")
+            p1_dob = st.date_input("जन्मतिथि / Date of Birth", value=None, min_value=pd.Timestamp(1970, 1, 1).date(), max_value=pd.Timestamp.now().date(), format="DD/MM/YYYY", key=_k("dob"))
+
+            p1_name_hi = st.text_input("1. आवेदक का पूरा नाम (हिन्दी में) / Full Name of Applicant (in Hindi)", key=_k("name_hi"))
+            p1_name_en = st.text_input("2. आवेदक का पूरा नाम (अंग्रेजी में, CAPITAL LETTERS) / Full Name of Applicant (in English)", key=_k("name_en"))
+
+            st.markdown("**3. पिता का नाम एवं व्यवसाय / Father's Name & Occupation**")
+            fa1, fa2, fa3 = st.columns([3, 3, 2])
+            p1_father = fa1.text_input("पिता का नाम / Father's Name", key=_k("father"))
+            p1_father_occ = fa2.text_input("व्यवसाय / Occupation", key=_k("father_occ"))
+            p1_father_type = fa3.selectbox("शासकीय / अशासकीय", ["", "Govt", "Non Govt"], key=_k("father_type"))
+
+            st.markdown("**4. माता का नाम एवं व्यवसाय / Mother's Name & Occupation**")
+            mo1, mo2, mo3 = st.columns([3, 3, 2])
+            p1_mother = mo1.text_input("माता का नाम / Mother's Name", key=_k("mother"))
+            p1_mother_occ = mo2.text_input("व्यवसाय / Occupation", key=_k("mother_occ"))
+            p1_mother_type = mo3.selectbox("शासकीय / अशासकीय", ["", "Govt", "Non Govt"], key=_k("mother_type"))
+
+            p1_address = st.text_area("5. स्थायी पता / Permanent Address", height=80, key=_k("address"))
+            e1, e2 = st.columns(2)
+            p1_mobile = e1.text_input("6. मोबाइल नं. / Mob. No.", max_chars=10, key=_k("mobile"))
+            p1_email = e2.text_input("Email ID", key=_k("email"))
+            d1, d2 = st.columns(2)
+            p1_form_date = d1.date_input("दिनांक / Date", value=pd.Timestamp.now().date(), format="DD/MM/YYYY", key=_k("form_date"))
+            p1_place = d2.text_input("स्थान / Place", key=_k("place"))
+
+            p1_submit = st.button("💾 Save Entry", type="primary", use_container_width=True, key="p1_save_entry_btn")
+
+            if p1_submit:
+                _errs = []
+                if not p1_form_no.strip():
+                    _errs.append("Form No. ज़रूरी है।")
+                elif p1_form_no.strip() in set(_p1_df["Form No."].astype(str).str.strip()):
+                    _errs.append(f"Form No. {p1_form_no.strip()} पहले से सेव है — नीचे टेबल में उसे सुधार सकते हैं।")
+                if not (p1_name_en.strip() or p1_name_hi.strip()):
+                    _errs.append("आवेदक का नाम (हिन्दी या अंग्रेज़ी) भरें।")
+                if p1_mobile.strip() and not re.fullmatch(r"\d{10}", p1_mobile.strip()):
+                    _errs.append("Mobile No. 10 अंकों का होना चाहिए।")
+                if p1_email.strip() and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", p1_email.strip()):
+                    _errs.append("Email ID सही नहीं लग रहा।")
+                if _errs:
+                    for _e in _errs:
+                        st.error("⚠️ " + _e)
+                else:
+                    _pct = p1_ex_pct
+                    _new = {
+                        "Form No.": p1_form_no.strip(), "Session": p1_session.strip(), "Category": p1_category or "",
+                        "Class Studying": p1_class_study.strip(),
+                        "Last Exam Year": p1_ex_year.strip(), "Last Exam Class": p1_ex_class.strip(),
+                        "Last Exam Marks Obtained": p1_ex_obt.strip(), "Last Exam Marks Total": p1_ex_tot.strip(),
+                        "Last Exam Percentage": _pct,
+                        "Applied Certificate Course": p1_default_course_duration(p1_course, p1_duration)[0], "Duration": p1_default_course_duration(p1_course, p1_duration)[1],
+                        "Date of Birth": p1_dob.strftime("%d/%m/%Y") if p1_dob else "",
+                        "Applicant Name (Hindi)": p1_name_hi.strip(), "Applicant Name (English)": p1_name_en.strip().upper(),
+                        "Father Name": p1_father.strip(), "Father Occupation": p1_father_occ.strip(), "Father Occupation Type": p1_father_type,
+                        "Mother Name": p1_mother.strip(), "Mother Occupation": p1_mother_occ.strip(), "Mother Occupation Type": p1_mother_type,
+                        "Permanent Address": p1_address.strip(), "Mobile No.": p1_mobile.strip(), "Email ID": p1_email.strip(),
+                        "Form Date": p1_form_date.strftime("%d/%m/%Y") if p1_form_date else "", "Place": p1_place.strip(),
+                        "Entry Timestamp": pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    }
+                    p1_form_save(pd.concat([_p1_df, pd.DataFrame([_new])], ignore_index=True))
+                    st.session_state["p1_form_round"] = _n + 1          # सारे fields खाली
+                    st.session_state["p1_saved_msg"] = f"✅ Form No. {_new['Form No.']} सेव हो गया। (कुल एंट्रियाँ: {len(_p1_df) + 1})"
+                    st.rerun()
+
+            st.markdown("---")
+            st.subheader(f"📋 अब तक की एंट्रियाँ ({len(_p1_df)})")
+            if _p1_df.empty:
+                st.info("अभी कोई एंट्री नहीं है।")
+                st.dataframe(_p1_df, hide_index=True, use_container_width=True)
+            else:
+                st.caption("गलती सुधारने के लिए सेल पर डबल-क्लिक करें; रो हटाने के लिए उसे चुनकर Delete दबाएँ; फिर नीचे 'Save Changes' दबाएँ।")
+                _p1_edit = st.data_editor(_p1_df, num_rows="dynamic", use_container_width=True, hide_index=True, key="p1_entries_editor")
+                if st.button("💾 Save Changes", key="p1_entries_save_changes"):
+                    p1_form_save(_p1_edit.fillna("").astype(str))
+                    st.success("✅ बदलाव सेव हो गए।")
+                    st.rerun()
+
+        # ----------------------------------------------------------------------
+        # P2: ADMISSION FORM PHOTO UPLOAD -> AUTO ENTRY (P3 Excel me dikhta hai)
+        # ----------------------------------------------------------------------
+        elif current_panel_id == "P2":
+            st.header(f"📷 {get_panel_title('P2')} (Form Photo Upload → P3 Entry)")
+            st.caption("Admission form ki photo/scan upload karein — data apne aap padh liya jata hai. Check karke Save karte hi entry P3 (Excel) me aa jati hai.")
+            _p2_files = st.file_uploader("📤 Form ki photo (JPG / PNG) — ek ya kai", type=["jpg", "jpeg", "png", "webp"],
+                                         accept_multiple_files=True, key="p2_form_photos")
+            if _p2_files:
+                with st.expander(f"🖼️ Upload ki gayi photos ({len(_p2_files)})", expanded=False):
+                    for _f in _p2_files:
+                        st.image(_f.getvalue(), caption=_f.name, width=320)
+
+            if st.button("🔍 फॉर्म पढ़ें", type="primary", disabled=not _p2_files, key="p2_read_btn", use_container_width=True):
+                _parsed, _errs = [], []
+                _prog = st.progress(0.0)
+                for _i, _f in enumerate(_p2_files):
+                    with st.spinner(f"{_f.name} पढ़ रहे हैं..."):
+                        _rec, _err = p2_ocr_form_image(p2_image_to_data_url(_f.getvalue(), _f.type or "image/jpeg"))
+                    if _err:
+                        _errs.append(f"{_f.name}: {_err}")
+                    else:
+                        _rec = {"Source File": _f.name, **_rec}
+                        _parsed.append(_rec)
+                    _prog.progress((_i + 1) / len(_p2_files))
+                _prog.empty()
+                if _parsed:
+                    with st.spinner("Hindi naam English naam se mila rahe hain..."):
+                        _parsed = p2_fix_hindi_names(_parsed)
+                st.session_state["p2_parsed_df"] = pd.DataFrame(_parsed) if _parsed else None
+                st.session_state["p2_parse_errors"] = _errs
+                st.rerun()
+
+            for _e in st.session_state.get("p2_parse_errors", []):
+                st.error("⚠️ " + _e)
+
+            _p2_df = st.session_state.get("p2_parsed_df")
+            if _p2_df is not None and not _p2_df.empty:
+                st.subheader(f"✅ पढ़ा गया डेटा ({len(_p2_df)}) — ज़रूरत हो तो सुधारें")
+                st.caption("हाथ की लिखावट में गलती हो सकती है, इसलिए Save से पहले एक बार मिलान कर लें। Form No. खाली न रहे।")
+                _p2_edit = st.data_editor(_p2_df, use_container_width=True, hide_index=True, num_rows="dynamic", key="p2_review_editor")
+                if st.button("🔤 Hindi naam English naam se theek karo", key="p2_fix_hindi_btn",
+                             help="English naam badla ho ya Hindi naam galat laga ho to dabayein."):
+                    _recs = _p2_edit.fillna("").astype(str).to_dict("records")
+                    with st.spinner("Hindi naam theek kar rahe hain..."):
+                        _recs = p2_fix_hindi_names(_recs)
+                    st.session_state["p2_parsed_df"] = pd.DataFrame(_recs)
+                    st.session_state.pop("p2_review_editor", None)
+                    st.rerun()
+                _p2_over = st.checkbox("पहले से सेव Form No. हो तो उसे नए डेटा से बदल दें (वरना छोड़ दिया जाएगा)", key="p2_overwrite")
+                if st.button("💾 P3 में Save करें", type="primary", key="p2_save_btn", use_container_width=True):
+                    _cur = p1_form_load()
+                    _ed = _p2_edit.fillna("").astype(str)
+                    _added, _updated, _skipped, _autos = 0, 0, [], []
+                    _stamp = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M:%S")
+                    for _, _r in _ed.iterrows():
+                        _fn = _r.get("Form No.", "").strip()
+                        _rec = {c: str(_r.get(c, "")).strip() for c in P1_FORM_COLUMNS}
+                        if not _fn:
+                            # Form No. photo se nahi padha gaya / khali hai -> entry ruke nahi, apne aap AUTO number de do
+                            _fn = p1_next_form_no(_cur)
+                            _rec["Form No."] = _fn
+                            _autos.append(f"{_r.get('Source File', '?')} → {_fn}")
+                        _rec["Applied Certificate Course"], _rec["Duration"] = p1_default_course_duration(_rec.get("Applied Certificate Course"), _rec.get("Duration"))
+                        _rec["Entry Timestamp"] = _stamp
+                        _hit = _cur.index[_cur["Form No."].astype(str).str.strip() == _fn]
+                        if len(_hit):
+                            if _p2_over:
+                                _cur.loc[_hit[0], P1_FORM_COLUMNS] = pd.Series(_rec)[P1_FORM_COLUMNS]
+                                _updated += 1
+                            else:
+                                _skipped.append(f"Form No. {_fn} (पहले से मौजूद)")
+                        else:
+                            _cur = pd.concat([_cur, pd.DataFrame([_rec])], ignore_index=True)
+                            _added += 1
+                    p1_form_save(_cur)
+                    st.session_state["p2_parsed_df"] = None
+                    st.session_state["p2_parse_errors"] = []
+                    st.session_state["p2_save_msg"] = f"✅ {_added} नई एंट्री जुड़ी, {_updated} अपडेट हुई — P3 (Data Panel) में देखें। अब कुल एंट्रियाँ: {len(_cur)}"
+                    _w = []
+                    if _autos:
+                        _w.append("Form No. खाली था, इसलिए अपने आप नंबर दिया गया (P3 में Edit करके असली नंबर डाल सकते हैं): " + "; ".join(_autos))
+                    if _skipped:
+                        _w.append("छोड़ी गई एंट्रियाँ: " + "; ".join(_skipped))
+                    st.session_state["p2_save_warn"] = _w
+                    st.rerun()
+            _p2_msg = st.session_state.pop("p2_save_msg", None)
+            if _p2_msg:
+                st.success(_p2_msg)
+                for _w in st.session_state.pop("p2_save_warn", []):
+                    st.warning("⚠️ " + _w)
+
+        # ----------------------------------------------------------------------
+        # P3: ADMISSION FORM ENTRIES — EXCEL (Edit / Lock / Print / PDF / Excel)
+        # ----------------------------------------------------------------------
+        elif current_panel_id == "P3":
+            _p3_df = p1_sort_entries(p1_form_load())      # Class Studying (A→Z / 1→9), phir English naam
+            st.session_state.setdefault("p3_locked", True)
+            st.session_state.setdefault("p3_edit_mode", False)
+            _p3_locked = st.session_state["p3_locked"]
+            _p3_editing = st.session_state["p3_edit_mode"] and not _p3_locked
+
+            # ---------- कॉलम-वार सर्च का नतीजा (Unlock मोड में). Lock मोड में टेबल खुद हेडर के नीचे सर्च देती है ----------
+            _p3_view = _p3_df
+            _p3_col_active = False
+            if not _p3_df.empty and not _p3_locked:
+                _m0 = pd.Series(True, index=_p3_df.index)
+                for _cn in _p3_df.columns:
+                    _t0 = str(st.session_state.get(f"p3_colsearch_{_cn}", "") or "").strip()
+                    if _t0:
+                        _p3_col_active = True
+                        _m0 &= _p3_df[_cn].astype(str).str.contains(_t0, case=False, na=False, regex=False)
+                _p3_view = _p3_df[_m0]
+            _p3_filtered = _p3_col_active
+
+            # ---------- 🎨 P3 का डिज़ाइन ----------
+            st.markdown("""
+<style>
+.p3-hero{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;padding:20px 26px;border-radius:16px;
+  background:linear-gradient(135deg,#0F2A4A 0%,#1D4A7A 100%);border-bottom:4px solid #C9973F;box-shadow:0 6px 20px rgba(15,42,74,.25);margin:0 0 16px 0;}
+.p3-hero .t{margin:0;color:#fff;font-size:25px;font-weight:800;line-height:1.25;}
+.p3-hero .s{margin:5px 0 0 0;color:#C9D6E8;font-size:13.5px;}
+.p3-badge{padding:8px 18px;border-radius:999px;font-weight:700;font-size:14px;white-space:nowrap;}
+.p3-badge.lock{background:#FDECEC;color:#B02A2A;border:1.5px solid #F2B8B8;}
+.p3-badge.unlock{background:#E6F6EC;color:#146C3A;border:1.5px solid #A9DDBE;}
+.p3-badge.edit{background:#FFF3D6;color:#8A5A00;border:1.5px solid #F0D48A;}
+.p3-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin:0 0 18px 0;}
+.p3-stat{background:#fff;border:1px solid #DCE3EC;border-left:5px solid #C9973F;border-radius:12px;padding:12px 16px;box-shadow:0 2px 10px rgba(15,42,74,.08);}
+.p3-stat .v{font-size:27px;font-weight:800;color:#0F2A4A;line-height:1.1;}
+.p3-stat .l{font-size:12.5px;color:#5b6675;margin-top:4px;}
+.p3-sec{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:800;color:#0F2A4A;margin:6px 0 8px 0;}
+.p3-sec:after{content:"";flex:1;height:2px;background:linear-gradient(90deg,#C9973F,transparent);}
+.p3-hint{font-size:13px;color:#5b6675;margin:2px 0 10px 0;}
+</style>""", unsafe_allow_html=True)
+
+            _p3_title = str(get_panel_title('P3')).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            if _p3_editing:
+                _p3_badge = '<span class="p3-badge edit">✏️ Edit Mode</span>'
+            elif _p3_locked:
+                _p3_badge = '<span class="p3-badge lock">🔒 Locked</span>'
+            else:
+                _p3_badge = '<span class="p3-badge unlock">🔓 Unlocked</span>'
+            st.markdown(f'<div class="p3-hero"><div><div class="t">📊 {_p3_title}</div>'
+                        f'<div class="s">Admission Form की सभी एंट्रियाँ — Excel view, Search, Print और Download</div></div>{_p3_badge}</div>',
+                        unsafe_allow_html=True)
+
+            def _p3_nuniq(_df, _c):
+                if _c not in _df.columns:
+                    return 0
+                return int(_df[_c].astype(str).str.strip().replace("", pd.NA).dropna().nunique())
+
+            st.markdown(
+                '<div class="p3-stats">'
+                f'<div class="p3-stat"><div class="v">{len(_p3_df)}</div><div class="l">📋 कुल एंट्रियाँ</div></div>'
+                f'<div class="p3-stat"><div class="v">{len(_p3_view)}</div><div class="l">👁️ अभी दिख रही एंट्रियाँ</div></div>'
+                f'<div class="p3-stat"><div class="v">{_p3_nuniq(_p3_df, "Applied Certificate Course")}</div><div class="l">🎓 अलग-अलग कोर्स</div></div>'
+                f'<div class="p3-stat"><div class="v">{_p3_nuniq(_p3_df, "Class Studying")}</div><div class="l">🏫 अलग-अलग Class</div></div>'
+                '</div>', unsafe_allow_html=True)
+
+            _p3_del_msg = st.session_state.pop("p3_del_msg", None)
+            if _p3_del_msg:
+                st.success(_p3_del_msg)
+
+            # 🔘 Toolbar: Unlock/Lock (Edit सिर्फ़ Unlock के बाद दिखता है)
+            if _p3_locked:
+                _tb1, _tb_sp = st.columns([1, 3])
+            else:
+                _tb1, _tb2, _tb_sp = st.columns([1, 1, 2])
+            with _tb1:
+                if st.button("🔓 Unlock करें" if _p3_locked else "🔒 Lock करें", key="p3_lock_btn", use_container_width=True,
+                             type="primary" if _p3_locked else "secondary",
+                             help="Lock होने पर list सिर्फ़ देखी जा सकती है।"):
+                    st.session_state["p3_locked"] = not _p3_locked
+                    if not _p3_locked:   # अब Lock हुआ -> edit बंद
+                        st.session_state["p3_edit_mode"] = False
+                    st.rerun()
+            if not _p3_locked:
+                with _tb2:
+                    if st.button("✖️ Edit बंद करें" if _p3_editing else "✏️ Edit करें", key="p3_edit_btn", use_container_width=True):
+                        st.session_state["p3_edit_mode"] = not _p3_editing
+                        st.rerun()
+            if _p3_locked:
+                st.markdown('<div class="p3-hint">🔒 अभी list सिर्फ़ देखने के लिए है। Edit, Delete और Form No. बनाने के टूल्स के लिए <b>🔓 Unlock करें</b> दबाएँ।</div>', unsafe_allow_html=True)
+            else:
+                st.markdown('<div class="p3-hint">🔓 Unlocked — <b>Edit करें</b> से बदलाव करें, या रो सिलेक्ट करके Delete करें। काम होने पर <b>🔒 Lock करें</b>।</div>', unsafe_allow_html=True)
+
+            # 🛠️ सिर्फ़ Unlock होने पर दिखने वाले टूल्स: कॉलम-वार सर्च + Form No. (LAW001…)
+            if not _p3_locked:
+                if not _p3_df.empty:
+                    with st.container(border=True):
+                        st.markdown('<div class="p3-sec">🔎 कॉलम-वार सर्च</div>', unsafe_allow_html=True)
+                        _p3_search_cols = list(_p3_df.columns)
+
+                        def _p3_clear_col_search():
+                            for _cc in _p3_search_cols:
+                                st.session_state[f"p3_colsearch_{_cc}"] = ""
+
+                        for _rs in range(0, len(_p3_search_cols), 4):
+                            _chunk = _p3_search_cols[_rs:_rs + 4]
+                            _slots = st.columns(4)
+                            for _slot, _cn in zip(_slots, _chunk):
+                                with _slot:
+                                    st.text_input(_cn, key=f"p3_colsearch_{_cn}", placeholder="🔎 खोजें...")
+                        if _p3_col_active:
+                            _cap_c, _clr_c = st.columns([4, 1])
+                            with _cap_c:
+                                st.caption(f"🔎 सर्च फ़िल्टर सक्रिय है — कुल `{len(_p3_view)}` रिकॉर्ड मैच हुए (पूरे `{len(_p3_df)}` रिकॉर्ड्स में से)।")
+                            with _clr_c:
+                                st.button("🧹 सर्च साफ़ करें", key="p3_clear_col_search_btn", use_container_width=True, on_click=_p3_clear_col_search)
+
+                with st.expander("🔢 Form No. LAW001 से बनाएँ (Class → नाम के क्रम में, A→Z)"):
+                    st.caption("List पहले Class Studying (छोटे से बड़े) और फिर English नाम (A→Z) के क्रम में जमती है। "
+                               "नीचे का बटन इसी क्रम में सभी को LAW001, LAW002, LAW003… Form No. दे देता है। ध्यान दें: इससे सभी पुराने Form No. बदल जाएँगे।")
+                    _law_ok = st.checkbox("समझ गया — सभी Form No. नए सिरे से बनेंगे", key="p3_law_ok")
+                    if st.button("🔢 Form No. बनाएँ", key="p3_law_btn", type="primary", disabled=not _law_ok or _p3_df.empty):
+                        _p3_new_law = p1_renumber_law(_p3_df)
+                        p1_form_save(_p3_new_law, sync=False)
+                        p1_master_renumber(_p3_df, _p3_new_law)
+                        st.session_state["p3_law_ok"] = False
+                        st.success("✅ Form No. LAW001 से नए सिरे से बन गए।")
+                        st.rerun()
+
+            st.markdown(f'<div class="p3-sec">📋 एंट्रियों की सूची</div>', unsafe_allow_html=True)
+            if _p3_editing:
+                st.info("✏️ सेल पर डबल-क्लिक करके बदलें। रो हटाने के लिए उसे चुनकर Delete दबाएँ (Delete सिर्फ़ तब, जब सभी Search खाली हों)। फिर 'Save Changes' दबाएँ।")
+                _p3_edit = st.data_editor(_p3_view, num_rows="fixed" if _p3_filtered else "dynamic",
+                                          use_container_width=True, hide_index=True, key="p3_editor")
+                if st.button("💾 Save Changes", type="primary", key="p3_save_changes"):
+                    _full = _p3_df.copy()
+                    _ed = _p3_edit.fillna("").astype(str)
+                    if _p3_filtered:
+                        _full.loc[_ed.index, P1_FORM_COLUMNS] = _ed[P1_FORM_COLUMNS]
+                    else:
+                        _full = _ed[P1_FORM_COLUMNS].reset_index(drop=True)
+                    p1_form_save(_full)
+                    st.session_state["p3_edit_mode"] = False
+                    st.session_state["p3_locked"] = True
+                    st.success("✅ बदलाव सेव हो गए — P3 फिर से Lock हो गया।")
+                    st.rerun()
+            elif _p3_locked and not _p3_view.empty:
+                # 🔒 P8 जैसी टेबल: हेडर और पहली रो के बीच हर कॉलम का सर्च बॉक्स, हेडर पर क्लिक = Sort (▲/▼), S.No. अपने-आप
+                st.caption("🔒 Locked — हर कॉलम के नीचे के बॉक्स में टाइप करके सर्च करें, हेडर पर क्लिक करके Sort करें।")
+                render_inline_filter_table(_p3_view, height=520)
+            elif _p3_view.empty:
+                st.info("अभी P1 में कोई एंट्री नहीं हुई है।" if _p3_df.empty else "🔎 कोई रिकॉर्ड मैच नहीं हुआ।")
+                st.dataframe(_p3_df.iloc[0:0], hide_index=True, use_container_width=True)
+            else:
+                # 🔴 P15 ki Master file jaisa Delete: row par click/checkbox se select karo, phir "Delete Selected Rows"
+                st.caption("🔴 जिस एंट्री को Delete करना है, उसे नीचे टेबल में क्लिक करके सिलेक्ट करें (बाईं ओर चेकबॉक्स; ऊपर हेडर के चेकबॉक्स से सभी चुनें), फिर **🗑️ Delete Selected Rows** दबाएँ।")
+                _p3_ver = st.session_state.setdefault("p3_sel_ver", 0)
+                _p3_src = _p3_view.copy()
+                _p3_src.insert(0, "_row_id", list(_p3_view.index))
+                _p3_event = st.dataframe(
+                    _p3_src, use_container_width=True, hide_index=True,
+                    column_order=[c for c in _p3_src.columns if c != "_row_id"],
+                    on_select="rerun", selection_mode="multi-row", key=f"p3_delete_selector_{_p3_ver}")
+                _p3_pos = list(_p3_event.selection.rows) if _p3_event and _p3_event.selection else []
+                _p3_marked = _p3_src.iloc[_p3_pos] if _p3_pos else _p3_src.iloc[0:0]
+                _dc1, _dc2 = st.columns([3, 1])
+                with _dc1:
+                    if not _p3_marked.empty:
+                        st.warning(f"⚠️ कुल {len(_p3_marked)} एंट्री सिलेक्ट हैं — Delete दबाने पर ये हमेशा के लिए हट जाएँगी।")
+                with _dc2:
+                    if st.button("🗑️ Delete Selected Rows", type="primary", use_container_width=True,
+                                 disabled=_p3_marked.empty, key="p3_delete_selected_btn"):
+                        _full_now = p1_form_load()
+                        _ids = [i for i in _p3_marked["_row_id"].tolist() if i in _full_now.index]
+                        _names = [f"{_full_now.loc[i, 'Form No.']}" for i in _ids]
+                        p1_form_save(_full_now.drop(index=_ids).reset_index(drop=True))
+                        p1_master_delete([_full_now.loc[i, "Form No."] for i in _ids])
+                        st.session_state["p3_sel_ver"] = _p3_ver + 1
+                        st.session_state["p3_del_msg"] = f"🗑️ {len(_ids)} एंट्री हटा दी गई: " + ", ".join(_names)
+                        st.rerun()
+
+            # ======================================================================
+            # 📤 Export / Print — list के ठीक नीचे: 📥 Excel | 📄 PDF | 🖨️ Print
+            # ======================================================================
+            if not _p3_df.empty and not _p3_view.empty:
+                st.markdown("""
+<style>
+.p3-exp-title{font-size:19px;font-weight:800;color:#0F2A4A;margin:0 0 2px 0;}
+.p3-exp-sub{font-size:13px;color:#5b6675;margin:0 0 10px 0;}
+.p3-exp-sub b{color:#0F2A4A;}
+.st-key-p3_excel_download button{height:46px;border-radius:10px;border:0;background:linear-gradient(135deg,#1E9E57,#146C3A);box-shadow:0 3px 8px rgba(20,108,58,.35);transition:all .15s;}
+.st-key-p3_excel_download button:hover{filter:brightness(1.08);transform:translateY(-1px);border:0;}
+.st-key-p3_excel_download button p,.st-key-p3_excel_download button span{color:#fff !important;font-weight:700;font-size:15px;}
+</style>""", unsafe_allow_html=True)
+                _p3_print_options = [c for c in P1_FORM_COLUMNS if c not in ("Entry Timestamp", "Place", "Form Date")]
+                _p3_default_print = [c for c in ["Form No.", "Applicant Name (English)", "Applicant Name (Hindi)",
+                                                 "Father Name", "Father Occupation", "Father Occupation Type",
+                                                 "Mother Name", "Mother Occupation", "Mother Occupation Type",
+                                                 "Last Exam Year", "Last Exam Class", "Last Exam Marks Obtained", "Last Exam Marks Total", "Last Exam Percentage",
+                                                 "Category", "Date of Birth", "Mobile No."] if c in _p3_print_options]
+                with st.container(border=True):
+                    st.markdown(f'<div class="p3-exp-title">📤 Export / Print</div>'
+                                f'<div class="p3-exp-sub">ऊपर की list की <b>{len(_p3_view)}</b> एंट्री (जितनी दिख रही हैं) Excel, PDF या Print में जाएँगी।</div>',
+                                unsafe_allow_html=True)
+                    with st.expander("🖨️ Print / PDF में कौन से columns आएँ (Excel में सभी columns आते हैं)"):
+                        _p3_print_cols = st.multiselect("Print / PDF में आने वाले columns:", _p3_print_options, default=_p3_default_print, key="p3_print_cols")
+                    if not _p3_print_cols:
+                        _p3_print_cols = _p3_default_print
+
+                    _fname = f"admission_form_entries_{pd.Timestamp.now().strftime('%Y%m%d_%H%M')}"
+                    _p3_css, _p3_pages = p3_build_report_pages(
+                        _p3_view, _p3_print_cols,
+                        find_college_logo_uri() or get_image_base64(st.session_state.pre_login_config.get("logo_path", "logo pratap.png")),
+                        find_short_term_logo_uri())
+                    _p3_html = """
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Devanagari:wght@400;700&display=swap" rel="stylesheet">
+<style>
+ body{margin:0;font-family:"Segoe UI",Arial,sans-serif;background:transparent;}
+ .bar{display:flex;gap:16px;}
+ .bar button{flex:1;height:46px;border:0;border-radius:10px;color:#fff;font-size:15px;font-weight:700;cursor:pointer;
+   box-shadow:0 3px 8px rgba(0,0,0,.22);transition:all .15s;font-family:inherit;}
+ .bar button:hover{filter:brightness(1.08);transform:translateY(-1px);}
+ .bar button:active{transform:translateY(0);}
+ .bar button:disabled{opacity:.65;cursor:wait;}
+ #pdfBtn{background:linear-gradient(135deg,#E04B4B,#B02A2A);}
+ #prBtn{background:linear-gradient(135deg,#2F6FDB,#1B4A9C);}
+ #area{position:absolute;left:-12000px;top:0;width:1062px;background:#fff;}
+ __CSS__
+ @media print{ .bar{display:none;} #area{position:static;width:auto;} @page{size:A4 landscape;margin:8mm;} }
+</style>
+<div class="bar">
+  <button id="pdfBtn" onclick="mkpdf()">📄 PDF डाउनलोड</button>
+  <button id="prBtn" onclick="window.print()">🖨️ Print</button>
+</div>
+<div id="area">__PAGES__</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html2pdf.js/0.10.1/html2pdf.bundle.min.js"></script>
+<script>
+async function mkpdf(){
+  var b=document.getElementById('pdfBtn');
+  if(!window.html2pdf){alert('PDF library load nahi hui (internet check karein). Tab tak 🖨️ Print -> Save as PDF use karein.');return;}
+  b.disabled=true; b.textContent='⏳ बन रही है...';
+  // Hindi font pehle pura load ho jaye (warna akshar toot jate hain)
+  try{
+    await document.fonts.load('400 14px "Noto Sans Devanagari"','अआइईकखगप्रताप');
+    await document.fonts.load('700 14px "Noto Sans Devanagari"','अआइईकखगप्रताप');
+    await document.fonts.ready;
+  }catch(e){}
+  // area ko screen se bahar (left:-12000px) rakha gaya hai -> uska clone seedha visible position me do, warna PDF blank aati hai
+  var el=document.getElementById('area').cloneNode(true);
+  el.removeAttribute('id');
+  el.style.position='static'; el.style.left='0'; el.style.top='0'; el.style.width='1062px';
+  el.style.background='#fff'; el.style.color='#000';
+  html2pdf().set({margin:8,filename:'__FNAME__.pdf',image:{type:'jpeg',quality:0.98},
+    html2canvas:{scale:2,scrollX:0,scrollY:0,windowWidth:1062},jsPDF:{unit:'mm',format:'a4',orientation:'landscape'},
+    pagebreak:{mode:['css']}})
+   .from(el).save().then(function(){b.disabled=false;b.textContent='📄 PDF डाउनलोड';});
+}
+</script>
+"""
+                    _p3_html = _p3_html.replace("__CSS__", _p3_css).replace("__PAGES__", _p3_pages).replace("__FNAME__", _fname)
+
+                    _ex_c1, _ex_c2 = st.columns([1, 2])
+                    with _ex_c1:
+                        st.download_button("📥 Excel डाउनलोड (.xlsx)",
+                                           data=dataframe_to_excel_bytes(_p3_view, "Admission Forms"),
+                                           file_name=f"{_fname}.xlsx",
+                                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                           key="p3_excel_download", use_container_width=True)
+                    with _ex_c2:
+                        components.html(_p3_html, height=56)
+                    st.caption("📄 PDF / 🖨️ Print A4 Landscape में बनता है। PDF बनने में कुछ सेकंड लग सकते हैं।")
+
+            with st.expander("📑 Excel के कॉलम्स"):
+                st.write(", ".join(P1_FORM_COLUMNS))
+
+        # ----------------------------------------------------------------------
+        # P4, P5, P6, P7: PLACEHOLDER PANELS (har panel ka kaam baad me jodna hai)
+        # ----------------------------------------------------------------------
+        elif current_panel_id == "P6":
+            p3s_css()
+            st.session_state.setdefault("p6_locked", True)
+            _p6_locked = st.session_state["p6_locked"]
+            _p6_badge = ('<span class="p3-badge lock">🔒 Locked</span>' if _p6_locked else
+                         ('<span class="p3-badge edit">✏️ Data Entry ON</span>' if st.session_state.get("p6_entry_mode", True)
+                          else '<span class="p3-badge unlock">🔓 Unlocked</span>'))
+            p3s_hero("🧮", get_panel_title('P6'),
+                     f"Marks ({P6_TOTAL_MARKS} में से) की entry: ✏️ हाथ से भरें या 📤 photo से अपने आप भरवाएँ → 💾 Save to Database। "
+                     "Search करें, सारे column यहीं दिखते रहेंगे; P7 में सिर्फ़ Grade जाएगा।", _p6_badge)
+            _p6_msg = st.session_state.pop("p6_msg", None)
+            if _p6_msg:
+                st.success(_p6_msg)
+            _p6_err = st.session_state.pop("p6_msg_err", None)
+            if _p6_err:
+                st.error(_p6_err)
+            st.session_state.setdefault("p6_entry_mode", True)
+            st.session_state.setdefault("p6_show_upload", False)
+            st.session_state.setdefault("p6_ver", 0)
+            _p6_draft = p6_draft_load()
+            _p6_stu = p67_students()
+            # 🆕 P6 me hamesha P8 Master ke SAB students aur unke saare column (Form No., Name, Father, Marks, Percentage) dikhte hain.
+            # Marks: abhi ka badla hua (unsaved) ya pehle se Save kiya hua. P7 me sirf Grade jaata hai.
+            _sv = p6_marks_load()
+            _sync = {fn: _p6_draft.get(fn, _sv.get(fn, "")) for fn in _p6_stu["Form No."].tolist()}
+            if _sync != _p6_draft:
+                p6_draft_save(_sync)
+                _p6_draft = _sync
+            _p6_top = st.container()
+            _p6_pr = st.container()
+            _p6_body = st.container()
+
+            # ---- buttons (Data Entry Mode | Blank List | Save to Database | Upload Image) ----
+            with _p6_top:
+                _save_clicked = False
+                _lk1, _lk_sp = st.columns([1, 3])
+                with _lk1:
+                    if st.button("🔓 Unlock करें" if _p6_locked else "🔒 Lock करें", key="p6_lock_btn", use_container_width=True,
+                         type="primary" if _p6_locked else "secondary",
+                         help="Lock होने पर list सिर्फ़ देखी जा सकती है — marks बदलना, Blank List, Save और Upload बंद रहते हैं।"):
+                        st.session_state["p6_locked"] = not _p6_locked
+                        st.rerun()
+                if _p6_locked:
+                    st.markdown('<div class="p3-hint">🔒 अभी list सिर्फ़ देखने के लिए है। Marks भरने / बदलने के लिए <b>🔓 Unlock करें</b> दबाएँ।</div>', unsafe_allow_html=True)
+                else:
+                    st.markdown('<div class="p3-hint">🔓 Unlocked — marks भरें / बदलें और <b>💾 Save to Database</b> दबाएँ। काम होने पर <b>🔒 Lock करें</b>।</div>', unsafe_allow_html=True)
+                if not _p6_locked:
+                    _b1, _b2, _b3, _b4 = st.columns(4)
+                    _mode_on = st.session_state["p6_entry_mode"]
+                    if _b1.button("✏️ Data Entry Mode: ON" if _mode_on else "👁️ Data Entry Mode: OFF", key="p6_btn_mode", use_container_width=True):
+                        st.session_state["p6_entry_mode"] = not _mode_on
+                        st.rerun()
+                    if _b2.button("📄 Blank List", key="p6_btn_blank", use_container_width=True,
+                                  help="सारे marks खाली करके Blank / Sign List बनाता है (Database के Save marks नहीं हटते)।"):
+                        _all = p67_students()["Form No."].tolist()
+                        if not _all:
+                            st.session_state["p6_msg_err"] = (f"P8 Master Database में {st.session_state.get('p67_master_rows', 0)} rows हैं पर कोई student list नहीं बनी "
+                                                              f"(ID / Application Number खाली या दोहराया हुआ: {st.session_state.get('p67_skipped', 0)} rows)।")
+                        else:
+                            p6_draft_save({fn: "" for fn in _all})
+                            st.session_state["p6_ver"] += 1
+                            st.session_state["p6_msg"] = f"📄 {len(_all)} students की Blank List बन गई (Database के Save marks वैसे ही हैं — नए marks भरकर Save करें)।"
+                        st.rerun()
+                    _save_clicked = _b3.button("💾 Save to Database", key="p6_btn_save", type="primary", use_container_width=True,
+                                               disabled=not _p6_draft)
+                    if _b4.button("📤 Upload Image", key="p6_btn_upload", use_container_width=True, disabled=not _p6_draft,
+                                  help="Marks list की photo — नंबर अपने आप भर जाएँगे।"):
+                        st.session_state["p6_show_upload"] = not st.session_state["p6_show_upload"]
+                        st.rerun()
+                _p6_sign = st.session_state.get("p6_sign", False)
+                if st.button("❌ Sign Column हटाएँ" if _p6_sign else "✍️ Sign Column जोड़ें", key="p6_btn_sign"):
+                    st.session_state["p6_sign"] = not _p6_sign
+                    st.rerun()
+                _p6_stu = p67_students()
+                st.caption(f"📚 सूची का स्रोत: {st.session_state.get('p67_source')} — Master में {st.session_state.get('p67_master_rows', 0)} rows | "
+                           f"list में आने लायक students: {len(_p6_stu)} | पहले से Save marks: {len(p6_marks_load())}")
+                if st.session_state.get("p67_skipped"):
+                    st.warning(f"⚠️ Master में {st.session_state['p67_skipped']} rows बिना ID / दोहरे ID की हैं — वे list में नहीं आईं।")
+
+            # ---- photo se marks ----
+            if st.session_state["p6_show_upload"] and _p6_draft and not _p6_locked:
+                with _p6_body:
+                    _imgs = st.file_uploader("📤 Marks list की photo (JPG / PNG) — नंबर अपने आप भर जाएँगे", type=["jpg", "jpeg", "png", "webp"],
+                                             accept_multiple_files=True, key=f"p6_img_{st.session_state['p6_ver']}")
+                    _done = st.session_state.setdefault("p6_ocr_done", set())
+                    for _f in (_imgs or []):
+                        _sig = f"{_f.name}|{_f.size}"
+                        if _sig in _done:
+                            continue
+                        with st.spinner(f"🔍 {_f.name} पढ़ी जा रही है..."):
+                            _durl = p2_image_to_data_url(_f.getvalue(), _f.type or "image/jpeg")
+                            _rows, _err = p6_ocr_marks_image(_durl)
+                        if _err:
+                            st.error(f"{_f.name}: {_err}")
+                            continue
+                        _dfm = p6_draft_df(_p6_draft)
+                        _fill, _bad = p6_apply_ocr(_rows or [], _dfm)
+                        _p6_draft.update(_fill)
+                        p6_draft_save(_p6_draft)
+                        _done.add(_sig)
+                        st.session_state["p6_ver"] += 1
+                        st.session_state["p6_msg"] = f"✅ {_f.name}: {len(_fill)} students के marks photo से भर गए।" + (
+                            f" ⚠️ {len(_bad)} row नहीं मिलीं: " + " | ".join(_bad[:8]) if _bad else "")
+                        st.rerun()
+
+            with _p6_body:
+                if not _p6_draft:
+                    st.info("📋 P8 Master Database में अभी कोई student नहीं है — इसलिए P6 खाली है।")
+                    _p6_cols = ["Form No.", "Student Name", "Father Name", "Marks Obtained", "Percentage"] + (["Signature"] if st.session_state.get("p6_sign", False) else [])
+                    st.dataframe(pd.DataFrame(columns=_p6_cols), hide_index=True, use_container_width=True)
+                    st.caption(f"🔎 P8 Master Database: {st.session_state.get('p67_master_rows', 0)} rows | list में आने लायक students: {len(_p6_stu)} | "
+                               f"marks पहले Save: {sum(1 for f in _p6_stu['Form No.'] if f in p6_marks_load())} | बिना ID/दोहरे ID वाली rows: {st.session_state.get('p67_skipped', 0)}")
+                else:
+                    _p6df = p6_draft_df(_p6_draft)
+                    _done_n = int(_p6df["Marks Obtained"].notna().sum())
+                    p3s_stats([(len(_p6df), "👥 कुल students"), (_done_n, "✅ Marks भरे"), (len(_p6df) - _done_n, "⏳ बाकी"),
+                               (len(p6_marks_load()), "💾 Database में Save marks")])
+                    _p6df["Percentage"] = [p67_pct_text(_x) for _x in _p6df["Marks Obtained"]]
+                    if st.session_state.get("p6_sign", False):
+                        _p6df["Signature"] = ""
+                    p3s_sec("📋 Marks की सूची")
+                    if st.session_state["p6_entry_mode"] and not _p6_locked:
+                        # 🔎 P3 jaisa कॉलम-वार सर्च — filter me sirf match hui rows editor me aati hain, baaki rows ke marks vaise hi rehte hain
+                        _p6v, _p6act, _p6sig = p3s_colsearch(_p6df, "p6")
+                        if _p6v.empty:
+                            st.info("🔎 कोई रिकॉर्ड मैच नहीं हुआ।")
+                            _p6ed = _p6v
+                        else:
+                            _p6ed = st.data_editor(
+                                _p6v, hide_index=True, use_container_width=True, num_rows="fixed",
+                                disabled=["Form No.", "Student Name", "Father Name", "Percentage", "Signature"],
+                                column_config={"Marks Obtained": st.column_config.NumberColumn(
+                                    f"Marks Obtained (/{P6_TOTAL_MARKS})", min_value=0, max_value=P6_TOTAL_MARKS, step=0.5, format="%g")},
+                                key=f"p6_editor_{st.session_state['p6_ver']}_{_p6sig}")
+                        _cur = {str(_fn).strip(): ("" if pd.isna(_mk) else f"{float(_mk):g}")
+                                for _fn, _mk in zip(_p6df["Form No."], _p6df["Marks Obtained"])}
+                        for _, _r in _p6ed.iterrows():
+                            _cur[str(_r["Form No."]).strip()] = "" if pd.isna(_r["Marks Obtained"]) else f"{float(_r['Marks Obtained']):g}"
+                    else:
+                        # 🔒 P3 (Lock mode) jaisi table: header ke neeche हर कॉलम का सर्च बॉक्स, header par click = Sort
+                        st.caption("🔎 हर कॉलम के नीचे के बॉक्स में टाइप करके सर्च करें, हेडर पर क्लिक करके Sort (▲/▼) करें।")
+                        _p6disp = _p6df.copy()
+                        _p6disp["Marks Obtained"] = [_p3s_cell(_x) for _x in _p6disp["Marks Obtained"]]
+                        render_inline_filter_table(_p6disp, height=520)
+                        _p6ed, _cur = _p6df, dict(_p6_draft)
+                    if _cur != {k: (f"{float(v):g}" if p67_num(v) is not None else "") for k, v in _p6_draft.items()}:
+                        p6_draft_save(_cur)           # haath se badle marks bhi draft me yaad rahe
+                        _p6_draft = _cur
+                    st.caption("💾 Save to Database दबाने पर marks सेव होंगे और P7 में उनका Grade दिखेगा। यह list वैसी ही रहेगी।")
+
+            # ---- Save to Database ----
+            if _save_clicked and _p6_draft:
+                _to_save = {k: v for k, v in _p6_draft.items() if p67_num(v) is not None}
+                _m = p6_marks_load()
+                _m.update(_to_save)
+                p6_marks_save(_m)
+                p6_draft_save({})                 # draft saaf -> agli baar P6 Save hue marks ke saath hi dikhega
+                st.session_state["p6_locked"] = True      # Save ke baad list wapas Lock (P3 jaisa)
+                st.session_state["p6_ver"] += 1
+                st.session_state["p6_ocr_done"] = set()
+                st.session_state["p6_show_upload"] = False
+                st.session_state["p6_msg"] = f"🎉 {len(_to_save)} students के Marks सेव हुए — P6 में सारे column वैसे ही दिखेंगे, P7 में सिर्फ़ Grade जाएगा।"
+                st.rerun()
+
+            # ---- Print / PDF (sign list) ----
+            if _p6_draft:
+                with _p6_pr:
+                    _p6_out = p6_draft_df(_p6_draft)[["Form No.", "Student Name", "Father Name", "Marks Obtained"]].copy()
+                    _p6_out["Marks Obtained"] = [("" if pd.isna(_x) else f"{_x:g}") for _x in _p6_out["Marks Obtained"]]
+                    p67_export_block(_p6_out, "Marks / Sign List", f"sign_list_{pd.Timestamp.now().strftime('%Y%m%d_%H%M')}",
+                                     "p6_excel_download", sign=st.session_state.get("p6_sign", False), excel=False)
+
+        elif current_panel_id == "P7":
+            p3s_css()
+            p3s_hero("🏆", get_panel_title('P7'),
+                     "Form No., Student Name, Father Name और Grade — सिर्फ़ Grade P7 में आता है — P6 में 💾 Save to Database दबाने पर। Search, Sort, Excel / PDF / Print।",
+                     '<span class="p3-badge info">🔎 Search + Sort</span>')
+            _p7 = p67_base_df()
+            if _p7.empty:
+                st.info("P8 Master Database में अभी कोई student नहीं है — इसलिए P7 खाली है।")
+                st.dataframe(pd.DataFrame(columns=["Form No.", "Student Name", "Father Name", "Grade"] + (["Signature"] if st.session_state.get("p7_sign", False) else [])),
+                             hide_index=True, use_container_width=True)
+            else:
+                _p7["Grade"] = [p67_grade(_x) for _x in _p7["Marks Obtained"]]
+                _p7_out = _p7[["Form No.", "Student Name", "Father Name", "Grade"]]
+                _p7_done = int(_p7["Marks Obtained"].notna().sum())
+                p3s_stats([(len(_p7), "👥 कुल students"), (_p7_done, "🏆 Grade मिला"), (len(_p7) - _p7_done, "⏳ Marks Save नहीं")])
+                _scale = " | ".join(f"{_g}: {_min}%+" for _min, _g in P7_GRADE_SCALE) + f" | {P7_FAIL_GRADE}: {P7_GRADE_SCALE[-1][0]}% से कम"
+                st.caption(f"📋 Grade scale — {_scale}  (जिनके Marks अभी Save नहीं हुए, उनका Grade '—')")
+                _p7_sign = st.session_state.get("p7_sign", False)
+                if st.button("❌ Sign Column हटाएँ" if _p7_sign else "✍️ Sign Column जोड़ें", key="p7_btn_sign"):
+                    st.session_state["p7_sign"] = not _p7_sign
+                    st.rerun()
+                p3s_sec("📋 Result की सूची")
+                st.caption("🔎 हर कॉलम के नीचे के बॉक्स में टाइप करके सर्च करें, हेडर पर क्लिक करके Sort (▲/▼) करें।")
+                render_inline_filter_table(_p7_out.assign(Signature="") if _p7_sign else _p7_out, height=520)
+                p3s_sec("📤 Export / Print")
+                p67_export_block(_p7_out, "Result List", f"result_list_{pd.Timestamp.now().strftime('%Y%m%d_%H%M')}", "p7_excel_download", sign=_p7_sign)
+
+        elif current_panel_id == "P4":
+            p3s_css()
+            p3s_hero("📋", get_panel_title('P4'),
+                     "P8 Master Database के सभी students — S4.1 Signature वाली Attendance List (A4 Portrait) और S4.2 Date-wise P / A Register (A4 Landscape)।",
+                     '<span class="p3-badge info">🔎 Search + Sort</span>')
+            _p4 = p67_students()
+            if _p4.empty:
+                st.info("📋 P8 Master Database में अभी कोई student नहीं है — इसलिए Attendance List खाली है।")
+            else:
+                _p4_all = _p4
+                _t41, _t42 = st.tabs(["S4.1 — ✍️ Signature वाली List", "S4.2 — 🗓️ Date-wise P / A Register"])
+                with _t41:
+                    _a0, _a0b = st.columns([3, 1])
+                    _p4_course_in = _a0.text_input("🎓 Name of Applied Certificate Course (heading में)", value=P1_DEFAULT_COURSE, key="p4_course")
+                    _p4_dur_in = _a0b.text_input("⏱️ Duration (heading में)", value=P1_DEFAULT_DURATION, key="p4_duration")
+                    _p4_course, _p4_dur = p1_default_course_duration(_p4_course_in, _p4_dur_in)  # खाली हो तो default
+                    _a2, _a3 = st.columns(2)
+                    _p4_date = _a2.text_input("📅 Date", value=pd.Timestamp.now().strftime("%d-%m-%Y"), key="p4_date")
+                    _p4_sort = _a3.selectbox("↕️ Order", ["Master के क्रम में", "Name A → Z", "Form No. के क्रम में"], key="p4_sort")
+                    if _p4_sort == "Name A → Z":
+                        _p4 = _p4.sort_values("Student Name", key=lambda c: c.str.lower()).reset_index(drop=True)
+                    elif _p4_sort == "Form No. के क्रम में":
+                        _p4 = _p4.sort_values("Form No.", key=lambda c: c.map(_cce_nat_key)).reset_index(drop=True)
+                    p3s_stats([(len(_p4), "👥 कुल students"), (_p4_date.strip() or "—", "📅 Date"), (_p4_sort, "↕️ Order")])
+                    p3s_sec("📋 Attendance की सूची")
+                    st.caption("🔎 हर कॉलम के नीचे के बॉक्स में टाइप करके सर्च करें, हेडर पर क्लिक करके Sort (▲/▼) करें।")
+                    render_inline_filter_table(_p4.assign(Signature=""), height=520)
+                    p3s_sec("📤 Export / Print")
+                    _p4_title = "Attendance List" + (f" | Date: {_p4_date.strip()}" if _p4_date.strip() else "")
+                    _p4_sub = f"{_p4_course} | {_p4_dur}"   # 🟢 label के बिना, सिर्फ़ Course | Duration
+                    p67_export_block(_p4, _p4_title, f"attendance_list_{pd.Timestamp.now().strftime('%Y%m%d_%H%M')}", "p4_excel_download", sign=True, show_date=False, landscape=False, subtitle=_p4_sub)
+                with _t42:
+                    _today = pd.Timestamp.now().date()
+                    _b1, _b1d = st.columns([3, 1])
+                    _b5, _b4 = st.columns(2)
+                    _b2, _b3 = st.columns(2)
+                    _r_course_in = _b1.text_input("🎓 Name of Applied Certificate Course (heading में)", value=P1_DEFAULT_COURSE, key="p4r_course")
+                    _r_dur_in = _b1d.text_input("⏱️ Duration (heading में)", value=P1_DEFAULT_DURATION, key="p4r_duration")
+                    _r_course, _r_dur = p1_default_course_duration(_r_course_in, _r_dur_in)  # खाली हो तो default
+                    _r_from = _b2.date_input("📅 किस Date से", value=_today, format="DD-MM-YYYY", key="p4r_from")
+                    _r_to = _b3.date_input("📅 किस Date तक", value=_today + pd.Timedelta(days=14), format="DD-MM-YYYY", key="p4r_to")
+                    _r_sort = _b4.selectbox("↕️ Order", ["Master के क्रम में", "Name A → Z", "Form No. के क्रम में"], key="p4r_sort")
+                    _r_sy = _r_from.year if _r_from.month >= 7 else _r_from.year - 1
+                    _r_session = _b5.text_input("🎓 Session", value=f"{_r_sy}-{(_r_sy + 1) % 100:02d}", key="p4r_session").strip()
+                    _r_skip = st.checkbox("🚫 रविवार (Sunday) की date हटाएँ", value=True, key="p4r_skip_sunday")
+                    _r_dates = p4_att_dates(_r_from, _r_to, _r_skip) if _r_from <= _r_to else []
+                    if _r_from > _r_to:
+                        st.error("⚠️ 'किस Date तक' वाली date, 'किस Date से' के बाद की होनी चाहिए।")
+                    elif (_r_to - _r_from).days + 1 > P4_MAX_DAYS:
+                        st.error(f"⚠️ एक बार में ज़्यादा से ज़्यादा {P4_MAX_DAYS} दिन (1 साल) चुनें।")
+                    elif not _r_dates:
+                        st.warning("⚠️ चुनी हुई range में सिर्फ़ रविवार है — दूसरी date चुनें।")
+                    else:
+                        _p4r = _p4_all
+                        if _r_sort == "Name A → Z":
+                            _p4r = _p4r.sort_values("Student Name", key=lambda c: c.str.lower()).reset_index(drop=True)
+                        elif _r_sort == "Form No. के क्रम में":
+                            _p4r = _p4r.sort_values("Form No.", key=lambda c: c.map(_cce_nat_key)).reset_index(drop=True)
+                        _r_pages = len(p4_att_months(_r_dates)) * -(-len(_p4r) // P4_ROWS_PER_PAGE)
+                        p3s_stats([(len(_p4r), "👥 कुल students"), (len(_r_dates), "📅 कुल Dates"), (_r_pages, "📄 PDF के pages")])
+                        p3s_sec("📋 P / A Register")
+                        st.caption("✍️ Date वाले खाली box में teacher **P** (Present / उपस्थित) या **A** (Absent / अनुपस्थित) लिखें।")
+                        render_inline_filter_table(_p4r.assign(**{f"{d:%d-%m}": "" for d in _r_dates}), height=520)
+                        p3s_sec("📤 Export / Print")
+                        _r_title = "Attendance Register"
+                        _r_sub = f"{_r_course} | {_r_dur}"   # 🟢 label के बिना, सिर्फ़ Course | Duration
+                        _r_fname = f"attendance_register_{_r_from:%d%m%Y}_{_r_to:%d%m%Y}"
+                        _x1, _x2 = st.columns([1, 2])
+                        with _x1:
+                            st.download_button("📥 Excel डाउनलोड (.xlsx)", data=p4_att_excel_bytes(_p4r, _r_title, _r_dates, _r_session, subtitle=_r_sub),
+                                               file_name=f"{_r_fname}.xlsx",
+                                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                               key="p4r_excel_download", use_container_width=True)
+                        with _x2:
+                            components.html(p4_att_print_html(_p4r, _r_title, _r_dates, _r_fname, _r_session, subtitle=_r_sub), height=56)
+                        st.caption(f"📄 PDF / 🖨️ Print A4 Landscape में बनता है — हर महीने का अलग page (एक page पर {P4_ROWS_PER_PAGE} students)।")
+
+        elif current_panel_id == "P5":
+            st.markdown("""
+<style>
+.p5-hero{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;padding:22px 28px;border-radius:18px;
+  background:linear-gradient(135deg,#0F2A4A 0%,#1D4A7A 70%,#2A63A0 100%);border-bottom:4px solid #C9973F;box-shadow:0 8px 24px rgba(15,42,74,.25);margin:0 0 16px 0;}
+.p5-hero .t{margin:0;color:#fff;font-size:26px;font-weight:800;line-height:1.25;}
+.p5-hero .s{margin:6px 0 0 0;color:#C9D6E8;font-size:13.5px;line-height:1.5;max-width:760px;}
+.p5-hero .tag{padding:8px 18px;border-radius:999px;font-weight:800;font-size:13px;color:#0F2A4A;background:linear-gradient(135deg,#F3D9A0,#C9973F);white-space:nowrap;}
+.p5-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin:0 0 18px 0;}
+.p5-stat{background:#fff;border:1px solid #DCE3EC;border-left:5px solid #C9973F;border-radius:12px;padding:12px 16px;box-shadow:0 2px 10px rgba(15,42,74,.08);}
+.p5-stat .v{font-size:27px;font-weight:800;color:#0F2A4A;line-height:1.1;}
+.p5-stat .l{font-size:12.5px;color:#5b6675;margin-top:4px;}
+.p5-sec{display:flex;align-items:center;gap:10px;font-size:17px;font-weight:800;color:#0F2A4A;margin:2px 0 10px 0;}
+.p5-sec:after{content:"";flex:1;height:2px;background:linear-gradient(90deg,#C9973F,transparent);}
+.p5-chips{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 10px 0;}
+.p5-chips span{padding:6px 14px;border-radius:999px;background:#E8F0FA;border:1px solid #C5D5EA;color:#0F2A4A;font-weight:700;font-size:13px;}
+.p5-note{font-size:13px;color:#5b6675;margin:6px 0 4px 0;}
+</style>""", unsafe_allow_html=True)
+            p3s_css()
+            _p5_qs = p5_questions_load()
+            _p5_stu = p67_students()
+            _p5_nans = sum(1 for _q in _p5_qs if _q.get("ans"))
+            st.session_state.setdefault("p5_locked", bool(_p5_qs))   # list ho to Lock se shuru (P3 jaisa), khali ho to Unlock
+            _p5_locked = st.session_state["p5_locked"]
+            _p5_badge = '<span class="p3-badge lock">🔒 Locked</span>' if _p5_locked else '<span class="p3-badge unlock">🔓 Unlocked</span>'
+            p3s_hero("📝", get_panel_title('P5'),
+                     "Objective questions डालें → हर student को उसके Set (A–H) के हिसाब से अलग क्रम में प्रश्न मिलते हैं, ताकि नकल न हो। A4 paper, हर page पर Set व Page No.", _p5_badge)
+            p3s_stats([(len(_p5_qs), "📚 Saved Questions"), (len(_p5_stu), "👥 Students (P8 Master)"),
+                     (len(P5_SETS), "🅰️ Sets (A से H)"), (_p5_nans, "🔑 Answers के साथ Questions")])
+            _p5_lk, _p5_lk_sp = st.columns([1, 3])
+            with _p5_lk:
+                if st.button("🔓 Unlock करें" if _p5_locked else "🔒 Lock करें", key="p5_lock_btn", use_container_width=True,
+                     type="primary" if _p5_locked else "secondary",
+                     help="Lock होने पर questions की list सिर्फ़ देखी जा सकती है — Delete और नए questions डालना बंद रहता है।"):
+                    st.session_state["p5_locked"] = not _p5_locked
+                    st.rerun()
+            if _p5_locked:
+                st.markdown('<div class="p3-hint">🔒 अभी list सिर्फ़ देखने के लिए है। Questions जोड़ने या Delete करने के लिए <b>🔓 Unlock करें</b> दबाएँ।</div>', unsafe_allow_html=True)
+            else:
+                st.markdown('<div class="p3-hint">🔓 Unlocked — Questions जोड़ें, या row सिलेक्ट करके Delete करें। काम होने पर <b>🔒 Lock करें</b>।</div>', unsafe_allow_html=True)
+            _p5_t1, _p5_t2 = st.tabs(["① Questions डालें", "② Papers बनाएँ / Print"])
+
+            with _p5_t1:
+                if st.session_state.get("p5_del_msg"):
+                    st.success(st.session_state.pop("p5_del_msg"))
+                _p5_new = None
+                if not _p5_locked:
+                    p3s_sec("✍️ Questions जोड़ें")
+                    _p5_mode = st.radio("Questions कैसे डालेंगे?", ["✍️ Text paste करें", "📤 Excel / CSV upload करें"], horizontal=True, key="p5_mode")
+                    if _p5_mode.startswith("✍️"):
+                        st.caption("Format: `1. प्रश्न` फिर नीचे `A) ...  B) ...  C) ...  D) ...` (अलग-अलग line में या एक ही line में)। सही उत्तर देना हो तो `Ans: B` लिखें (Answer Key के लिए, optional)।")
+                        _p5_txt = st.text_area("Questions यहाँ paste करें", height=320, key="p5_text",
+                                               placeholder="1. भारत की राजधानी क्या है?\nWhat is the capital of India?\nA) मुंबई\nB) दिल्ली (Delhi)\nC) कोलकाता\nD) चेन्नई\nAns: B\n\n2. ...")
+                        if st.button("🔍 Questions पढ़ें", key="p5_parse_btn", type="primary"):
+                            _p5_new = p5_parse_text(_p5_txt)
+                    else:
+                        st.caption("Excel में: **Column 1 = Question, Column 2 से 5 = Options, Column 6 = Answer (A/B/C/D या 1-4; सिर्फ़ teacher के लिए, paper में नहीं छपेगा)**। Header row हो या न हो, दोनों चलेगा।")
+                        _p5_up = st.file_uploader("Excel / CSV", type=["xlsx", "xls", "csv"], key="p5_upload")
+                        if _p5_up is not None and st.button("🔍 File पढ़ें", key="p5_file_btn", type="primary"):
+                            try:
+                                _p5_df = pd.read_csv(_p5_up, dtype=str, encoding="utf-8-sig", header=None).fillna("") if _p5_up.name.lower().endswith(".csv") \
+                                    else pd.read_excel(_p5_up, dtype=str, header=None).fillna("")
+                                _p5_new = p5_parse_table(_p5_df)
+                            except Exception as _e:
+                                st.error(f"File पढ़ी नहीं गई: {_e}")
+                if _p5_new is not None:
+                    st.session_state["p5_pending"] = _p5_new
+                _pend = st.session_state.get("p5_pending")
+                if _pend:
+                    _no_opt = [i + 1 for i, q in enumerate(_pend) if len(q["opts"]) < 2]
+                    _n_ans = sum(1 for q in _pend if q["ans"])
+                    st.success(f"✅ {len(_pend)} questions मिले" + (f" | सही उत्तर मिले: {_n_ans}" if _n_ans else " | (सही उत्तर नहीं दिए — Answer Key नहीं बनेगी)"))
+                    if len(_pend) != 100:
+                        st.warning(f"⚠️ आपने 100 questions बताए थे, यहाँ {len(_pend)} मिले — एक बार नीचे list जाँच लें।")
+                    if _no_opt:
+                        st.warning("⚠️ इन question numbers में 2 से कम options पहचाने गए: " + ", ".join(map(str, _no_opt[:30])))
+                    if _p5_locked:
+                        st.caption("🔒 Locked — Preview सिर्फ़ देखने के लिए है। Delete / Save के लिए 🔓 Unlock करें।")
+                        render_inline_filter_table(p5_qs_df(_pend), height=420)
+                    else:
+                        st.caption("🔴 जो question हटाना है उसे नीचे टेबल में सिलेक्ट करें (बाईं ओर चेकबॉक्स; हेडर के चेकबॉक्स से सभी), फिर **🗑️ Delete Selected Rows** दबाएँ।")
+                        _pv = st.session_state.setdefault("p5_pend_ver", 0)
+                        _pdf, _pact, _psig = p3s_colsearch(p5_qs_df(_pend), "p5pend")
+                        if _pdf.empty:
+                            st.info("🔎 कोई question मैच नहीं हुआ।")
+                        _pev = st.dataframe(_pdf, hide_index=True, use_container_width=True,
+                                            on_select="rerun", selection_mode="multi-row", key=f"p5_pend_sel_{_pv}_{_psig}")
+                        # सर्च लगा हो तब भी सिलेक्ट की गई row का असली question No. ("No." कॉलम) से सही position मिलती है
+                        _ppos = [int(_pdf.iloc[i]["No."]) - 1 for i in (list(_pev.selection.rows) if _pev and _pev.selection else [])
+                                 if i < len(_pdf) and int(_pdf.iloc[i]["No."]) - 1 < len(_pend)]
+                        _pc1, _pc2 = st.columns([3, 1])
+                        if _ppos:
+                            _pc1.warning(f"⚠️ कुल {len(_ppos)} question सिलेक्ट हैं — Delete दबाने पर ये Preview से हट जाएँगे।")
+                        if _pc2.button("🗑️ Delete Selected Rows", type="primary", use_container_width=True, disabled=not _ppos, key="p5_pend_del_btn"):
+                            st.session_state["p5_pending"] = [q for i, q in enumerate(_pend) if i not in set(_ppos)]
+                            st.session_state["p5_pend_ver"] = _pv + 1
+                            st.rerun()
+                        _s1, _s2 = st.columns(2)
+                        if _s1.button("💾 ये Questions Save करें", key="p5_save_btn", type="primary", use_container_width=True):
+                            p5_questions_save(_pend)
+                            st.session_state.pop("p5_pending", None)
+                            st.session_state["p5_locked"] = True      # Save ke baad list wapas Lock
+                            st.success(f"🎉 {len(_pend)} questions Save हो गए — अब ② Papers बनाएँ में जाएँ।")
+                            st.rerun()
+                        if _s2.button("🗑️ Preview हटाएँ", key="p5_clear_pending", use_container_width=True):
+                            st.session_state.pop("p5_pending", None)
+                            st.rerun()
+                elif _p5_qs:
+                    _p5_noopt = [i + 1 for i, q in enumerate(_p5_qs) if len(q.get("opts", [])) < 2]
+                    if _p5_noopt:
+                        st.error("⚠️ इन questions में options नहीं मिले, इसलिए paper में options नहीं आएँगे (Question No.): " + ", ".join(map(str, _p5_noopt[:60]))
+                                 + (" ..." if len(_p5_noopt) > 60 else "") + " — इन्हें Delete करके options के साथ दोबारा paste करें।")
+                    p3s_sec(f"📋 Save किए हुए {len(_p5_qs)} Questions की सूची")
+                    if _p5_locked:
+                        st.caption("🔒 Locked — हर कॉलम के नीचे के बॉक्स में टाइप करके सर्च करें, हेडर पर क्लिक करके Sort करें। Delete के लिए 🔓 Unlock करें।")
+                        render_inline_filter_table(p5_qs_df(_p5_qs), height=520)
+                    else:
+                        st.caption("🔴 जिस question को Delete करना है, उसे नीचे टेबल में क्लिक करके सिलेक्ट करें (बाईं ओर चेकबॉक्स; ऊपर हेडर के चेकबॉक्स से सभी चुनें), फिर **🗑️ Delete Selected Rows** दबाएँ।")
+                        _sv = st.session_state.setdefault("p5_sel_ver", 0)
+                        _sdf, _sact, _ssig = p3s_colsearch(p5_qs_df(_p5_qs), "p5saved")
+                        if _sdf.empty:
+                            st.info("🔎 कोई question मैच नहीं हुआ।")
+                        _sev = st.dataframe(_sdf, hide_index=True, use_container_width=True,
+                                            on_select="rerun", selection_mode="multi-row", key=f"p5_saved_sel_{_sv}_{_ssig}")
+                        # सर्च लगा हो तब भी सिलेक्ट की गई row का असली question No. ("No." कॉलम) से सही position मिलती है
+                        _spos = [int(_sdf.iloc[i]["No."]) - 1 for i in (list(_sev.selection.rows) if _sev and _sev.selection else [])
+                                 if i < len(_sdf) and int(_sdf.iloc[i]["No."]) - 1 < len(_p5_qs)]
+                        _sc1, _sc2 = st.columns([3, 1])
+                        if _spos:
+                            _sc1.warning(f"⚠️ कुल {len(_spos)} question सिलेक्ट हैं — Delete दबाने पर ये हमेशा के लिए हट जाएँगे (बाकी questions का No. अपने आप नए सिरे से लग जाएगा)।")
+                        if _sc2.button("🗑️ Delete Selected Rows", type="primary", use_container_width=True, disabled=not _spos, key="p5_saved_del_btn"):
+                            _keep = [q for i, q in enumerate(_p5_qs) if i not in set(_spos)]
+                            p5_questions_save(_keep)
+                            st.session_state["p5_sel_ver"] = _sv + 1
+                            st.session_state["p5_del_msg"] = f"🗑️ {len(_spos)} question हटा दिए गए — अब {len(_keep)} questions बचे हैं।"
+                            st.rerun()
+
+            with _p5_t2:
+                if not _p5_qs:
+                    st.info("पहले ① Questions डालें और Save करें।")
+                elif _p5_stu.empty:
+                    st.info("📋 P8 Master Database में अभी कोई student नहीं है।")
+                else:
+                    _p5_exam = ""   # Exam का नाम paper में नहीं छपता
+                    _p5_date = ""   # Date, Name, Form No., Father Name paper में खाली छपते हैं (हाथ से भरेंगे); सिर्फ़ Set भरा आता है
+                    _p5_code = ""   # Paper Code paper में नहीं छपता
+                    _p5_paper = ""  # PAPER-I paper में नहीं छपता
+                    with st.container(border=True):
+                        st.markdown('<div class="p5-sec"><span>📄</span> Paper की जानकारी</div>', unsafe_allow_html=True)
+                        _p5_sub = st.text_input("📖 Subject", key="p5_subject")
+                        _h1, _h2, _h3 = st.columns(3)
+                        _p5_time = _h1.text_input("⏱️ Time", value="1 Hour", key="p5_time")
+                        _p5_max = _h2.text_input("🎯 Max Marks", value=str(len(_p5_qs)), key="p5_max")
+                        _p5_min = _h3.text_input("✅ Min. Marks", value="", key="p5_min")
+                        _q1, _q2, _q3 = st.columns([2, 2, 1])
+                        _p5_qtype = _q1.text_input("🧾 Question type", value="Objective Type Questions", key="p5_qtype")
+                        _p5_note = _q2.text_input("📌 NOTE", value="Attempt All Questions.", key="p5_note")
+                        _p5_mline = _q3.text_input("🧮 Marks line", value=f"{len(_p5_qs)}x1={len(_p5_qs)}", key=f"p5_mline_{len(_p5_qs)}")
+                        _p5_instr = st.text_area("📋 निर्देश / Instructions (optional — हर line अलग; खाली छोड़ेंगे तो box नहीं आएगा)", value="", height=80, key="p5_instr")
+                    with st.container(border=True):
+                        st.markdown('<div class="p5-sec"><span>🔀</span> Set और Questions का क्रम</div>', unsafe_allow_html=True)
+                        st.markdown('<div class="p5-note">🅰️ Papers में सिर्फ़ 8 Set (A से H) बनते हैं; students को क्रम से Set A, B, C … H मिलते हैं (पास-पास वालों का Set अलग)।</div>', unsafe_allow_html=True)
+                        _sd1, _sd2 = st.columns([1, 2])
+                        _p5_seed = _sd1.text_input("🔑 Set / Seed", value="SET1", key="p5_seed",
+                                                   help="यही रखेंगे तो दोबारा print करने पर हर student का वही order आएगा। बदलेंगे तो सबका order बदल जाएगा।")
+                        _p5_shopt = _sd2.checkbox("🔀 Options (1/2/3/4) भी हर student के लिए आपस में बदलें", value=False, key="p5_shopt",
+                                                  help="बंद रखने पर सिर्फ़ questions ऊपर-नीचे होंगे, options वैसे ही रहेंगे।")
+                    with st.container(border=True):
+                        st.markdown('<div class="p5-sec"><span>🖨️</span> Print Layout</div>', unsafe_allow_html=True)
+                        _p5_orient = st.radio("📐 Paper Orientation", ["↔️ Landscape (आड़ा) — 3 column", "↕️ Portrait (सीधा) — 2 column"], horizontal=True, key="p5_orient")
+                        _lc1, _lc2 = st.columns(2)
+                        _p5_font = _lc1.slider("🔠 Font (pt) — बड़ा font = पढ़ने में आसान", 6.0, 12.0, 9.5, 0.1, key="p5_font3",
+                                               help="Questions ज़्यादा हों तो paper अपने आप अगले page पर चला जाता है (कोई question कटता नहीं)।")
+                        _p5_pg_opts = {"♾️ कोई limit नहीं (जितने pages लगें, Font slider के हिसाब से)": 0,
+                                       "📄 सिर्फ़ 1 page": 1, "📄 सिर्फ़ 2 pages": 2, "📄 सिर्फ़ 3 pages": 3}
+                        _p5_pg_sel = _lc2.selectbox("📑 Pages की limit", list(_p5_pg_opts.keys()), index=0, key="p5_pg_limit",
+                                                    help="limit चुनने पर font अपने आप छोटा होता है ताकि paper उतने pages में आ जाए (सबसे छोटा 4.5pt)। 'कोई limit नहीं' में Font slider जितना बड़ा font और ज़रूरत के हिसाब से pages बनेंगे।")
+                        _p5_maxpg = _p5_pg_opts[_p5_pg_sel]
+                    _p5_use = _p5_stu
+                    with st.container(border=True):
+                        st.markdown('<div class="p5-sec"><span>👥</span> Students</div>', unsafe_allow_html=True)
+                        _p5_all = st.checkbox("सभी students के papers बनाएँ", value=True, key="p5_all")
+                        if not _p5_all:
+                            _lab = {f"{r['Form No.']} — {r['Student Name']}": r["Form No."] for _, r in _p5_stu.iterrows()}
+                            _pick = st.multiselect("Students चुनें", list(_lab.keys()), key="p5_pick")
+                            _p5_use = _p5_stu[_p5_stu["Form No."].isin([_lab[x] for x in _pick])]
+                    if _p5_use.empty:
+                        st.info("कम से कम एक student चुनें।")
+                    else:
+                        _html, _key_df = p5_build_html(_p5_qs, _p5_use, _p5_seed.strip() or "SET1", _p5_shopt, _p5_exam.strip(), _p5_sub.strip(),
+                                                       _p5_date, _p5_time.strip(), _p5_max.strip(), _p5_font,
+                                                       meta={"code": _p5_code, "paper": _p5_paper, "min_marks": _p5_min, "qtype": _p5_qtype,
+                                                             "note": _p5_note, "marks_line": _p5_mline, "instr": _p5_instr,
+                                                             "orient": "portrait" if "Portrait" in _p5_orient else "landscape"},
+                                                       max_pages=_p5_maxpg)
+                        st.markdown('<div class="p5-sec"><span>👁️</span> Preview और Print</div>', unsafe_allow_html=True)
+                        st.markdown(f'<div class="p5-chips"><span>👥 Papers: {len(_p5_use)}</span><span>❓ हर paper में questions: {len(_p5_qs)}</span>'
+                                    f'<span>📐 {"Portrait" if "Portrait" in _p5_orient else "Landscape"}</span><span>🔠 {_p5_font} pt</span></div>', unsafe_allow_html=True)
+                        components.html(_html, height=980, scrolling=True)
+                        st.caption("🖨️ ऊपर के **Print** बटन से print करें। Print dialog में Paper = A4, Scale = 100%, One-sided रखें। सारे questions अपने आप कई pages में बँटते हैं और हर page के नीचे Set व Page No. आता है।")
+                        if any(q.get("ans") for q in _p5_qs):
+                            _mk = pd.DataFrame([{"No.": i + 1, "Question": q["q"].replace("\n", " / "),
+                                                 **{f"Option {k + 1}": o.replace("\n", " ") for k, o in enumerate(q["opts"])},
+                                                 "Answer": (str(P5_OPT_LETTERS.index(q["ans"]) + 1) if q.get("ans") in P5_OPT_LETTERS else ""),
+                                                 "Answer (A-D)": q.get("ans", "")} for i, q in enumerate(_p5_qs)])
+                            st.download_button("👩‍🏫 Teacher Answer Key (Question-wise: No. / Answer) — Excel",
+                                               data=dataframe_to_excel_bytes(_mk, "Teacher Key"),
+                                               file_name=f"teacher_answer_key_{pd.Timestamp.now().strftime('%Y%m%d_%H%M')}.xlsx",
+                                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                               key="p5_master_key_download")
+                            st.download_button("🔑 Student-wise Answer Key (हर student का अलग क्रम) — Excel",
+                                               data=dataframe_to_excel_bytes(_key_df, "Answer Key"),
+                                               file_name=f"answer_key_{(_p5_seed.strip() or 'SET1')}_{pd.Timestamp.now().strftime('%Y%m%d_%H%M')}.xlsx",
+                                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                               key="p5_key_download")
+                        else:
+                            st.caption("ℹ️ Questions में सही उत्तर (Ans) नहीं दिए गए, इसलिए Answer Key नहीं बनी।")
+
+        elif current_panel_id == "P8":
+            st.header(f"🛠️ {get_panel_title('P8')} (Full Super-Admin Control Command)")
+            
+            # 📢 Live Notice Board Manager Panel Area
+            hdr_c1_p15_show_notice_board, hdr_c2_p15_show_notice_board = st.columns([6, 1])
+            with hdr_c1_p15_show_notice_board:
+                st.subheader("📢 Live Notice Board Manager")
+            with hdr_c2_p15_show_notice_board:
+                if st.button("🙈 Hide" if st.session_state.get("p15_show_notice_board", True) else "👁️ Unhide", key="p15_show_notice_board_toggle_btn", use_container_width=True):
+                    st.session_state["p15_show_notice_board"] = not st.session_state.get("p15_show_notice_board", True)
+                    st.rerun()
+
+            if st.session_state.get("p15_show_notice_board", True):
+                with st.expander("कॉलेज सूचना पटल (Official Notice Board) की गाइडलाइंस एडिट करें", expanded=True):
+                    with st.form(key="p15_global_notice_form_final_secure"):
+                        updated_notice_input = st.text_area(
+                            "सूचना पटल की पंक्तियाँ लिखें (प्रत्येक नई लाइन मुख्य पेज पर एक नया पॉइंट बनेगी):",
+                            value=st.session_state.notice_text,
+                            height=150,
+                            key="p15_notice_text_area_input_final_secure"
+                        )
+                        if st.form_submit_button("Publish & Save Notice Board Permanently", type="primary", use_container_width=True):
+                            st.session_state.notice_text = updated_notice_input
+                            save_notice_board(updated_notice_input)
+                            st.success("🎉 कॉलेज सूचना पटल सफलतापूर्वक अपडेट हो गया है! यह बिना लॉगिन वाले होम पेज पर लाइव दिखाई देगा।")
+                            st.rerun()
+
+            st.markdown("---")
+
+            # --- (P12 se yahan shift kiya gaya) Header Elements & Branding Themes ---
+            hdr_c1_p15_show_header_branding, hdr_c2_p15_show_header_branding = st.columns([6, 1])
+            with hdr_c1_p15_show_header_branding:
+                st.subheader("🖼️ Header Elements & Branding Themes")
+            with hdr_c2_p15_show_header_branding:
+                if st.button("🙈 Hide" if st.session_state.get("p15_show_header_branding", True) else "👁️ Unhide", key="p15_show_header_branding_toggle_btn", use_container_width=True):
+                    st.session_state["p15_show_header_branding"] = not st.session_state.get("p15_show_header_branding", True)
+                    st.rerun()
+
+            if st.session_state.get("p15_show_header_branding", True):
+                with st.form(key="p15_landing_view_editor_form_secure"):
+                    col_view1, col_view2 = st.columns(2)
+                    with col_view1:
+                        header_toggle = st.checkbox(
+                            "Display Institutional Header Text Block", 
+                            value=bool(st.session_state.pre_login_config.get("show_header_text", True))
+                        )
+                        mantra_text = st.text_input(
+                            "Spiritual Invocation / Mantra Text:", 
+                            value=str(st.session_state.pre_login_config.get("header_mantra", "ॐ श्री गुरवे नमः"))
+                        )
+                    with col_view2:
+                        system_title_text = st.text_input(
+                            "Main Gateway Application Title:", 
+                            value=str(st.session_state.pre_login_config.get("system_title", "Permanent Shared Live Database System"))
+                        )
+
+                    st.markdown("##### 🔤 Header Text Font Size")
+                    col_font1, col_font2 = st.columns(2)
+                    with col_font1:
+                        mantra_font_size = st.number_input(
+                            "Spiritual Invocation / Mantra — Font Size (px):",
+                            min_value=10, max_value=60,
+                            value=int(st.session_state.pre_login_config.get("header_mantra_font_size", 24)),
+                            key="p15_mantra_font_size_slider"
+                        )
+                    with col_font2:
+                        title_font_size = st.number_input(
+                            "Main Gateway Application Title — Font Size (px):",
+                            min_value=10, max_value=80,
+                            value=int(st.session_state.pre_login_config.get("header_title_font_size", 32)),
+                            key="p15_title_font_size_slider"
+                        )
+
+                    st.markdown("##### Notice Board Branding Colors")
+                    col_theme1, col_theme2 = st.columns(2)
+                    with col_theme1:
+                        border_color = st.color_picker(
+                            "Left Accent Border Color:",
+                            value=str(st.session_state.pre_login_config.get("notice_board_border_color", "#FF5733"))
+                        )
+                    with col_theme2:
+                        bg_color = st.color_picker(
+                            "Container Background Surface Color:", 
+                            value=str(st.session_state.pre_login_config.get("notice_board_bg_color", "#f9f9f9"))
+                        )
+                    
+                    submit_settings = st.form_submit_button("💾 Apply & Save Landing View Settings Permanently", type="primary", use_container_width=True)
+                    
+                    if submit_settings:
+                        updated_config = {
+                            "show_header_text": header_toggle,
+                            "header_mantra": mantra_text,
+                            "system_title": system_title_text,
+                            "header_mantra_font_size": mantra_font_size,
+                            "header_title_font_size": title_font_size,
+                            "notice_board_border_color": border_color,
+                            "notice_board_bg_color": bg_color
+                        }
+                        st.session_state.pre_login_config = updated_config
+                        save_pre_login_config(updated_config)
+                        st.success("🎉 डैशबोर्ड विजुअल सेटिंग्स सफलतापूर्वक सेव हो गई हैं!")
+                        st.rerun()
+
+            st.markdown("---")
+
+            # --- (P12 se yahan shift kiya gaya) Logo Upload, Size & Fit Mode Customizer ---
+            hdr_c1_p15_show_logo_upload, hdr_c2_p15_show_logo_upload = st.columns([6, 1])
+            with hdr_c1_p15_show_logo_upload:
+                st.subheader("🖼️ लोगो अपलोड, साइज़ और फिट मोड कंट्रोल")
+            with hdr_c2_p15_show_logo_upload:
+                if st.button("🙈 Hide" if st.session_state.get("p15_show_logo_upload", True) else "👁️ Unhide", key="p15_show_logo_upload_toggle_btn", use_container_width=True):
+                    st.session_state["p15_show_logo_upload"] = not st.session_state.get("p15_show_logo_upload", True)
+                    st.rerun()
+
+            if st.session_state.get("p15_show_logo_upload", True):
+                st.caption("यहाँ से नया लोगो अपलोड करें, उसकी Width/Height अलग-अलग सेट करें और Fit Mode चुनें — Live Preview में सेव करने से पहले ही देख सकते हैं कि लोगो कैसा दिखेगा।")
+
+                current_logo_path = st.session_state.pre_login_config.get("logo_path", "logo pratap.png")
+                current_logo_w = int(st.session_state.pre_login_config.get("logo_width", 110))
+                current_logo_h = int(st.session_state.pre_login_config.get("logo_height", 110))
+                current_logo_fit = st.session_state.pre_login_config.get("logo_fit_mode", "contain")
+
+                new_logo_file = st.file_uploader(
+                    "नया लोगो अपलोड करें (PNG/JPG) — खाली छोड़ने पर मौजूदा लोगो बना रहेगा:",
+                    type=["png", "jpg", "jpeg"],
+                    key="p15_logo_uploader_v1"
+                )
+
+                col_logo1, col_logo2, col_logo3 = st.columns(3)
+                with col_logo1:
+                    logo_width_input = st.number_input("↔️ Logo Width (px)", min_value=30, max_value=400, value=current_logo_w, key="p15_logo_width_slider_v1")
+                with col_logo2:
+                    logo_height_input = st.number_input("↕️ Logo Height (px)", min_value=30, max_value=400, value=current_logo_h, key="p15_logo_height_slider_v1")
+                with col_logo3:
+                    fit_options = ["contain", "cover"]
+                    fit_index = fit_options.index(current_logo_fit) if current_logo_fit in fit_options else 0
+                    logo_fit_input = st.selectbox(
+                        "🖼️ Fit Mode",
+                        options=fit_options,
+                        index=fit_index,
+                        format_func=lambda x: "contain (पूरी image दिखेगी, कटेगी नहीं)" if x == "contain" else "cover (box भरेगा, extra हिस्सा crop हो सकता है)",
+                        key="p15_logo_fit_selector_v1"
+                    )
+
+                preview_img_base64 = ""
+                if new_logo_file is not None:
+                    preview_bytes = new_logo_file.getvalue()
+                    preview_img_base64 = f"data:image/png;base64,{base64.b64encode(preview_bytes).decode()}"
+                else:
+                    preview_img_base64 = get_image_base64(current_logo_path)
+
+                st.markdown("##### 👁️ Live Preview")
+                if preview_img_base64:
+                    st.markdown(
+                        f"""
+                        <div style="width:{logo_width_input}px; height:{logo_height_input}px; display:flex; align-items:center; justify-content:center;
+                                    overflow:hidden; border-radius:8px; box-shadow:0 4px 10px rgba(0,0,0,0.15); border:1px solid #e2e8f0; background:#fff;">
+                            <img src="{preview_img_base64}" style="width:100%; height:100%; object-fit:{logo_fit_input}; display:block;">
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+                else:
+                    st.info("ℹ️ अभी कोई लोगो उपलब्ध नहीं है — प्रीव्यू देखने के लिए एक लोगो अपलोड करें।")
+
+                if st.button("📏 साइज़ & फिट सेव करें", type="primary", use_container_width=True, key="p15_logo_save_btn_v1"):
+                    saved_path = current_logo_path
+                    if new_logo_file is not None:
+                        ext = os.path.splitext(new_logo_file.name)[1] or ".png"
+                        saved_path = f"custom_logo{ext}"
+                        with open(saved_path, "wb") as f_logo:
+                            f_logo.write(new_logo_file.getvalue())
+
+                    updated_logo_config = dict(st.session_state.pre_login_config)
+                    updated_logo_config["logo_path"] = saved_path
+                    updated_logo_config["logo_width"] = logo_width_input
+                    updated_logo_config["logo_height"] = logo_height_input
+                    updated_logo_config["logo_fit_mode"] = logo_fit_input
+
+                    st.session_state.pre_login_config = updated_logo_config
+                    save_pre_login_config(updated_logo_config)
+                    st.success("🎉 लोगो साइज़, फिट मोड और (यदि अपलोड की गई हो तो) नई इमेज सफलतापूर्वक सेव हो गई!")
+                    st.rerun()
+
+            st.markdown("---")
+            hdr_c1_p15_show_panel_names, hdr_c2_p15_show_panel_names = st.columns([6, 1])
+            with hdr_c1_p15_show_panel_names:
+                st.subheader("✏️ Dynamic 5 Panels Name & Label Customizer")
+            with hdr_c2_p15_show_panel_names:
+                if st.button("🙈 Hide" if st.session_state.get("p15_show_panel_names", True) else "👁️ Unhide", key="p15_show_panel_names_toggle_btn", use_container_width=True):
+                    st.session_state["p15_show_panel_names"] = not st.session_state.get("p15_show_panel_names", True)
+                    st.rerun()
+
+            if st.session_state.get("p15_show_panel_names", True):
+                with st.expander("5 पैनल्स के नाम (App Titles) एडिट करने के लिए यहाँ क्लिक करें", expanded=False):
+                    with st.form(key="p15_panel_rename_matrix_form_final_secure"):
+                        p_setup1, p_setup2 = st.columns(2)
+                        temp_panel_mappings = {}
+                        for idx, p_key in enumerate(DEFAULT_PANELS.keys()):
+                            current_panel_name = st.session_state.panel_names.get(p_key, DEFAULT_PANELS[p_key])
+                            if idx % 2 == 0:
+                                with p_setup1: 
+                                    temp_panel_mappings[p_key] = st.text_input(f"Name for {p_key}:", value=current_panel_name, key=f"p15_ren_final_{p_key}")
+                            else:
+                                with p_setup2: 
+                                    temp_panel_mappings[p_key] = st.text_input(f"Name for {p_key}:", value=current_panel_name, key=f"p15_ren_final_{p_key}")
+                        
+                        if st.form_submit_button("Save All 5 Panel Titles Permanently", type="primary", use_container_width=True):
+                            st.session_state.panel_names = temp_panel_mappings
+                            save_panel_names(temp_panel_mappings)
+                            st.success("✅ सभी 5 पैनल्स के नाम अपडेट हो गए हैं!")
+                            st.rerun()
+
+            st.markdown("---")
+            hdr_c1_p15_show_panel_visibility, hdr_c2_p15_show_panel_visibility = st.columns([6, 1])
+            with hdr_c1_p15_show_panel_visibility:
+                st.subheader("🛡️ Global 5 Panels Visibility Toggle Switch Board")
+            with hdr_c2_p15_show_panel_visibility:
+                if st.button("🙈 Hide" if st.session_state.get("p15_show_panel_visibility", True) else "👁️ Unhide", key="p15_show_panel_visibility_toggle_btn", use_container_width=True):
+                    st.session_state["p15_show_panel_visibility"] = not st.session_state.get("p15_show_panel_visibility", True)
+                    st.rerun()
+
+            if st.session_state.get("p15_show_panel_visibility", True):
+                vis_cols = st.columns(len(DEFAULT_PANELS))
+                for i, p_key in enumerate(DEFAULT_PANELS.keys()):
+                    with vis_cols[i]:
+                        status_lbl = "🙈 Hidden" if st.session_state.get(f"hide_panel_{p_key}", False) else "👀 Active"
+                        if st.button(f"{p_key}\n({status_lbl})", use_container_width=True, key=f"p15_btn_v_final_{p_key}"):
+                            st.session_state[f"hide_panel_{p_key}"] = not st.session_state.get(f"hide_panel_{p_key}", False)
+                            st.rerun()
+
+            # ⚙️ सुपर-एडमिन मास्टर ड्रॉपडाउन लिस्ट कस्टमाइज़र
+            st.markdown("---")
+            hdr_c1_p15_show_dropdown_customizer, hdr_c2_p15_show_dropdown_customizer = st.columns([6, 1])
+            with hdr_c1_p15_show_dropdown_customizer:
+                st.subheader("⚙️ Super-Admin Master Dropdown List Customizer")
+            with hdr_c2_p15_show_dropdown_customizer:
+                if st.button("🙈 Hide" if st.session_state.get("p15_show_dropdown_customizer", True) else "👁️ Unhide", key="p15_show_dropdown_customizer_toggle_btn", use_container_width=True):
+                    st.session_state["p15_show_dropdown_customizer"] = not st.session_state.get("p15_show_dropdown_customizer", True)
+                    st.rerun()
+
+            if st.session_state.get("p15_show_dropdown_customizer", True):
+                st.markdown("पैनल 1 (Data Onboarding) में दिखने वाली तीनों स्क्रॉल सूचियों के विकल्पों को यहाँ से लाइव कस्टमाइज़ करें:")
+                
+                col_drop1, col_drop2, col_drop3 = st.columns(3)
+                with col_drop1:
+                    st.markdown("##### 📁 1. File Segments / Types")
+                    edited_file_types = st.text_area("File Types (एक प्रति लाइन):", value="\n".join(st.session_state.p1_dropdown_schemas["file_types"]), height=140, key="p15_custom_file_types_text")
+                with col_drop2:
+                    st.markdown("##### 📆 2. Academic Years")
+                    edited_years = st.text_area("Admission Years (एक प्रति लाइन):", value="\n".join(st.session_state.p1_dropdown_schemas["academic_years"]), height=140, key="p15_custom_years_text")
+                with col_drop3:
+                    st.markdown("##### ⏳ 3. Academic Sessions")
+                    edited_sessions = st.text_area("Admission Sessions (एक प्रति line):", value="\n".join(st.session_state.p1_dropdown_schemas["academic_sessions"]), height=140, key="p15_custom_sessions_text")
+                
+                if st.button("💾 Apply & Update Master Dropdown Framework", type="primary", use_container_width=True, key="p15_save_dropdowns_btn"):
+                    st.session_state.p1_dropdown_schemas["file_types"] = [line.strip() for line in edited_file_types.split("\n") if line.strip()]
+                    st.session_state.p1_dropdown_schemas["academic_years"] = [line.strip() for line in edited_years.split("\n") if line.strip()]
+                    st.session_state.p1_dropdown_schemas["academic_sessions"] = [line.strip() for line in edited_sessions.split("\n") if line.strip()]
+                    st.success("🎉 ड्रॉपडाउन सूचियाँ सफलतापूर्वक अपडेट हो गईं!")
+                    st.rerun()
+
+            # ======================================================================
+            # 🔐 न्यू मॉड्यूल: सुरक्षित मास्टर CSV/XLSX फ़ाइल ओवरराइट अपलोडर (Fixed Auto Lock)
+            # ======================================================================
+            st.markdown("---")
+            hdr_c1_p15_show_master_overwrite, hdr_c2_p15_show_master_overwrite = st.columns([6, 1])
+            with hdr_c1_p15_show_master_overwrite:
+                st.subheader("⚠️ Advanced Action: Dangerous Master File Overwrite Uploader (CSV / XLSX)")
+            with hdr_c2_p15_show_master_overwrite:
+                if st.button("🙈 Hide" if st.session_state.get("p15_show_master_overwrite", True) else "👁️ Unhide", key="p15_show_master_overwrite_toggle_btn", use_container_width=True):
+                    st.session_state["p15_show_master_overwrite"] = not st.session_state.get("p15_show_master_overwrite", True)
+                    st.rerun()
+
+            if st.session_state.get("p15_show_master_overwrite", True):
+                st.warning("यह एक अत्यंत संवेदनशील विकल्प है। यहाँ नई फ़ाइल अपलोड करने पर वर्तमान का पूरा लाइव डेटाबेस (`shared_student_database.csv`) स्थायी रूप से मिट जाएगा और नई फ़ाइल का डेटा नया मास्टर बन जाएगा।")
+                
+                # ऑटो-रीसेट ट्रिगर काउंटर स्टेट जो विजेट को रीबूट करेगा
+                if "p15_uploader_reset_counter" not in st.session_state:
+                    st.session_state.p15_uploader_reset_counter = 0
+
+                with st.expander("🔑 सुरक्षित मास्टर फ़ाइल अपलोड गेटवे खोलें", expanded=False):
+                    col_up_pass, col_up_file = st.columns(2)
+                    
+                    with col_up_pass:
+                        # काउंटर को की (Key) के साथ जोड़कर डायनेमिक बनाया गया है ताकि एरर न आए
+                        uploader_secure_password = st.text_input(
+                            "🛡️ फ़ाइल अपलोडर स्पेशल पासवर्ड दर्ज करें:", 
+                            type="password", 
+                            key=f"p15_master_pass_widget_run_{st.session_state.p15_uploader_reset_counter}"
+                        )
+                    
+                    with col_up_file:
+                        is_password_correct = (uploader_secure_password == "admin@upload15")
+                        
+                        uploaded_master_file = st.file_uploader(
+                            "सिस्टम में ओवरराइट करने के लिए मास्टर फ़ाइल चुनें (CSV / XLSX / XLS):", 
+                            type=["csv", "xlsx", "xls"],
+                            key=f"p15_master_file_widget_run_{st.session_state.p15_uploader_reset_counter}",
+                            disabled=not is_password_correct
+                        )
+                    
+                    if uploader_secure_password and not is_password_correct:
+                        st.error("❌ गलत फ़ाइल अपलोडर पासवर्ड! अपलोड ब्लॉक लॉक है।")
+                    elif is_password_correct:
+                        st.success("🔓 पासवर्ड सत्यापित! आप फ़ाइल अपलोड कर सकते हैं।")
+                        
+                        if uploaded_master_file is not None:
+                            st.info(f"📁ं चयनित फ़ाइल: `{uploaded_master_file.name}` प्रोसेस होने के लिए तैयार है।")
+                            
+                            confirm_overwrite_checkbox = st.checkbox(
+                                "मैं प्रमाणित करता हूँ कि मैं पुराना मास्टर डेटा डिलीट करके इस नई फ़ाइल को लाइव डेटाबेस बनाना चाहता हूँ।",
+                                key=f"p15_master_chk_run_{st.session_state.p15_uploader_reset_counter}"
+                            )
+                            
+                            if st.button("💥 FORCE OVERWRITE COMPLETE MASTER DATABASE NOW", type="primary", use_container_width=True, disabled=not confirm_overwrite_checkbox):
+                                try:
+                                    raw_uploaded_df = read_uploaded_file_as_csv_df(uploaded_master_file)
+                                    
+                                    if raw_uploaded_df.empty:
+                                        st.error("❌ अपलोडेड फ़ाइल के अंदर कोई मान्य डेटा नहीं मिला।")
+                                        if _UPLOAD_DIAG["info"]:
+                                            st.caption(f"🔎 Diagnostic: {_UPLOAD_DIAG['info']}")
+                                    else:
+                                        raw_uploaded_df = raw_uploaded_df.apply(lambda x: x.str.strip() if x.dtype == "object" else x)
+                                        
+                                        for col in DEFAULT_COLUMNS:
+                                            if col not in raw_uploaded_df.columns:
+                                                raw_uploaded_df[col] = ""
+                                        
+                                        if "Target Panel Visibility" not in raw_uploaded_df.columns or raw_uploaded_df["Target Panel Visibility"].eq("").all():
+                                            raw_uploaded_df["Target Panel Visibility"] = "P2"
+                                        
+                                        finalized_uploaded_master = raw_uploaded_df[DEFAULT_COLUMNS].copy()
+                                        save_live_data(finalized_uploaded_master)
+                                        
+                                        # 🔒 सुरक्षित रीसेट मैकेनिज्म: काउंटर बदलते ही विजेट फ्रेश रीबूट हो जाएगा और पुराना डेटा मिट जाएगा
+                                        st.session_state.p15_uploader_reset_counter += 1
+                                        
+                                        st.success(f"🎉 शत-प्रतिशत सफलता! `{uploaded_master_file.name}` को नया लाइव मास्टर डेटाबेस बना दिया गया है। गेटवे को सुरक्षित लॉक कर दिया गया है।")
+                                        st.balloons()
+                                        st.rerun()
+                                        
+                                except Exception as upload_err:
+                                    st.error(f"मास्टर फ़ाइल डेटा प्रोसेसिंग चक्र में तकनीकी खराबी आई: {upload_err}")
+
+            # ----------------------------------------------------------------------
+            # यहाँ से आपका पुराना कोड वापस शुरू हो जाएगा:
+            # ----------------------------------------------------------------------
+            st.markdown("---")
+            hdr_c1_p15_show_master_db_view, hdr_c2_p15_show_master_db_view = st.columns([6, 1])
+            with hdr_c1_p15_show_master_db_view:
+                st.subheader("📊 Master Database List View & Advanced Operational Controls")
+            with hdr_c2_p15_show_master_db_view:
+                if st.button("🙈 Hide" if st.session_state.get("p15_show_master_db_view", True) else "👁️ Unhide", key="p15_show_master_db_view_toggle_btn", use_container_width=True):
+                    st.session_state["p15_show_master_db_view"] = not st.session_state.get("p15_show_master_db_view", True)
+                    st.rerun()
+
+            if st.session_state.get("p15_show_master_db_view", True):
+                
+                # Action Toggles Column Layout
+                col_ctrl1, col_ctrl2, col_ctrl3 = st.columns(3)
+                with col_ctrl3:
+                    lock_label = "🔒 लिस्ट लॉक करें (Locked)" if st.session_state.admin_lock_state else "🔓 लिस्ट अनलॉक करें (Editable)"
+                    if st.button(lock_label, use_container_width=True, type="primary" if not st.session_state.admin_lock_state else "secondary", key="p15_lock_toggle_master_btn_final"):
+                        st.session_state.admin_lock_state = not st.session_state.admin_lock_state
+                        st.rerun()
+
+                with col_ctrl1:
+                    lbl_edit = "👀 एडमिट टेक्स्ट FUNCTION: active" if st.session_state.admin_unhide_edit else "🙈 एडमिट टेक्स्ट FUNCTION: hidden"
+                    if st.button(lbl_edit, use_container_width=True, disabled=st.session_state.admin_lock_state, key="p15_edit_toggle_master_btn_final"):
+                        st.session_state.admin_unhide_edit = not st.session_state.admin_unhide_edit
+                        st.rerun()
+
+                with col_ctrl2:
+                    lbl_move = "👀 कॉलम मूव बटन्स: active" if st.session_state.admin_unhide_move else "🙈 कॉलम मूव बटन्स: hidden"
+                    if st.button(lbl_move, use_container_width=True, key="p15_move_toggle_master_btn_final"):
+                        st.session_state.admin_unhide_move = not st.session_state.admin_unhide_move
+                        st.rerun()
+
+                # ======================================================================
+                # 🔀 कॉलम शिफ्टर ब्लॉक (लिस्ट लॉक होने पर यह आटोमेटिक फ्रीज हो जाएगा)
+                # ======================================================================
+                if st.session_state.admin_unhide_move:
+                    st.info("🔀 कॉलम का क्रम बदलने के लिए सेलेक्ट करें (Select Column to Shift):")
+                    
+                    # 🚨 यदि लिस्ट लॉक है, तो ड्रॉपडाउन को भी डिसेबल (फ्रीज) कर दें
+                    target_col = st.selectbox(
+                        "मूव करने के लिए कॉलम चुनें:", 
+                        options=[c for c in st.session_state.admin_columns_order if c not in P15_HIDDEN_GRID_COLUMNS], 
+                        disabled=st.session_state.admin_lock_state,
+                        key="p15_column_shifter_select_box_final"
+                    )
+                    c_left, c_right = st.columns(2)
+                    
+                    # 🔒 सुरक्षा गेटवे: यदि लिस्ट लॉक है (admin_lock_state = True), तो बटन लॉक रहेंगे
+                    if c_left.button("⬅️ Shift Left", use_container_width=True, disabled=st.session_state.admin_lock_state, key="p15_shift_left_master_btn_final"):
+                        idx = st.session_state.admin_columns_order.index(target_col)
+                        if idx > 0:
+                            st.session_state.admin_columns_order[idx], st.session_state.admin_columns_order[idx-1] = st.session_state.admin_columns_order[idx-1], st.session_state.admin_columns_order[idx]
+                            st.rerun()
+                            
+                    if c_right.button("➡️ Shift Right", use_container_width=True, disabled=st.session_state.admin_lock_state, key="p15_shift_right_master_btn_final"):
+                        idx = st.session_state.admin_columns_order.index(target_col)
+                        if idx < len(st.session_state.admin_columns_order) - 1:
+                            st.session_state.admin_columns_order[idx], st.session_state.admin_columns_order[idx+1] = st.session_state.admin_columns_order[idx+1], st.session_state.admin_columns_order[idx]
+                            st.rerun()
+
+                # फ़ील्ड्स और ऑर्डर्स मैपिंग
+                # 🙈 Permanent Fix: "Application Number" aur "Payment Date" ab P15 ki master grid me nahi dikhenge
+                # (In dono ka data aur P11 wala Twin-Sync engine bilkul pehle jaisa hi normal kaam karta rahega)
+                render_columns = [col for col in st.session_state.admin_columns_order if col in live_db.columns and col not in P15_HIDDEN_GRID_COLUMNS]
+
+                # 🕓 "पेंडिंग डिलीट" स्टेज: जब तक "Save Grid Changes" बटन नहीं दबाया जाता, तब तक Delete
+                #    सिर्फ़ रो को व्यू से छुपाता है — असली CSV फ़ाइल में कुछ भी परमानेंट डिलीट नहीं होता।
+                if "p15_pending_delete_ids" not in st.session_state:
+                    st.session_state.p15_pending_delete_ids = set()
+
+                live_db_for_display = live_db.drop(
+                    index=[i for i in st.session_state.p15_pending_delete_ids if i in live_db.index],
+                    errors="ignore"
+                )
+
+                ordered_db = live_db_for_display[render_columns].copy()
+                ordered_db_display = ordered_db.rename(columns={c: get_display_name(c) for c in ordered_db.columns})
+                # 🛡️ पूरा (बिना सर्च-फ़िल्टर वाला) view — "Save Grid Changes" इसी से सेव होगा, ताकि सर्च चालू होने पर बाकी रिकॉर्ड CSV से गलती से न हट जाएँ
+                ordered_db_display_all = ordered_db_display.copy()
+
+                # ======================================================================
+                # 🔍 हर कॉलम के नाम के ठीक नीचे, टेबल शुरू होने से ठीक पहले सर्च बॉक्स
+                #    टाइप करते ही टेबल लाइव फ़िल्टर होगी (केस-इनसेंसिटिव, "Contains" मैच)।
+                #    कई कॉलम में एक साथ टेक्स्ट भरें तो सभी शर्तें एक साथ (AND) लागू होंगी।
+                # ======================================================================
+                if not live_db.empty and not st.session_state.admin_lock_state:
+                    search_display_columns = list(ordered_db_display.columns)
+                    cols_per_row = 4
+                    col_search_values = {}
+                    for row_start in range(0, len(search_display_columns), cols_per_row):
+                        row_cols_chunk = search_display_columns[row_start:row_start + cols_per_row]
+                        search_row_widgets = st.columns(len(row_cols_chunk))
+                        for widget_slot, disp_col_name in zip(search_row_widgets, row_cols_chunk):
+                            with widget_slot:
+                                col_search_values[disp_col_name] = st.text_input(
+                                    disp_col_name,
+                                    key=f"p15_colsearch_{disp_col_name}",
+                                    placeholder="🔎 खोजें..."
+                                )
+
+                    # फ़िल्टर लागू करें: सिर्फ़ वही रो दिखेंगी जो हर भरे हुए सर्च बॉक्स की शर्त पूरी करें
+                    active_filter_mask = pd.Series(True, index=ordered_db_display.index)
+                    for disp_col_name, search_text in col_search_values.items():
+                        search_text = (search_text or "").strip()
+                        if search_text:
+                            active_filter_mask &= ordered_db_display[disp_col_name].astype(str).str.contains(
+                                search_text, case=False, na=False, regex=False
+                            )
+
+                    if not active_filter_mask.all():
+                        cap_col, clear_col = st.columns([4, 1])
+                        with cap_col:
+                            st.caption(f"🔎 सर्च फ़िल्टर सक्रिय है — कुल `{active_filter_mask.sum()}` रिकॉर्ड मैच हुए (पूरे `{len(active_filter_mask)}` रिकॉर्ड्स में से)।")
+                        with clear_col:
+                            if st.button("🧹 सर्च साफ़ करें", key="p15_clear_col_search_btn", use_container_width=True):
+                                for disp_col_name in search_display_columns:
+                                    st.session_state[f"p15_colsearch_{disp_col_name}"] = ""
+                                st.rerun()
+
+                    ordered_db_display = ordered_db_display[active_filter_mask]
+                    live_db_for_display = live_db_for_display.loc[ordered_db_display.index]
+
+                ordered_db_display.insert(0, "S.No.", range(1, len(ordered_db_display) + 1))
+
+                # 🆕 Subject-wise CCE marks (Format 5 se save hue) ko Master Grid ke view/Excel me jodo.
+                # Ye sirf dikhane ke liye hain — master CSV me koi naya column save nahi hota aur edit/save table pehle jaisi hi rehti hai.
+                ordered_db_view = ordered_db_display.copy()
+                try:
+                    _app_src = "Admission Application Number" if "Admission Application Number" in live_db.columns else "Application Number"
+                    _cce_extra = cce_marks_wide_columns(live_db.loc[ordered_db_display.index, _app_src])
+                    if not _cce_extra.empty:
+                        # Purane (ab khali) single CCE-I/II/III/Total columns hata do, taaki double/khali columns na dikhein
+                        for _lg in ("CCE-I", "CCE-II", "CCE-III", "CCE Total"):
+                            _lgd = get_display_name(_lg)
+                            if _lgd in ordered_db_view.columns and (ordered_db_view[_lgd].astype(str).str.strip().replace({"nan": ""}) == "").all():
+                                ordered_db_view = ordered_db_view.drop(columns=[_lgd])
+                        ordered_db_view = ordered_db_view.join(_cce_extra)
+                except Exception as _cce_view_err:
+                    st.warning(f"Subject-wise CCE marks जोड़ने में समस्या: {_cce_view_err}")
+
+                st.markdown(f"**📈 मुख्य लाइव डेटाबेस रिकॉर्ड्स की कुल संख्या:** `{len(ordered_db_display)}`")
+                if len(ordered_db_view.columns) > len(ordered_db_display.columns) - 0 and any(" | CCE-" in str(c) for c in ordered_db_view.columns):
+                    st.caption("📊 हर Subject के CCE-I / II / III / Total अलग columns में दिख रहे हैं (P7 Format 5 से सेव हुए marks)। ये columns सिर्फ़ 🔒 Locked view और Excel download में आते हैं।")
+
+                # ==================================================================
+                # 📥 P15 Master Database — Excel (.xlsx) Download System
+                # जो भी रिकॉर्ड्स अभी ग्रिड में दिख रहे हैं (सर्च फ़िल्टर लगा हो तो सिर्फ़ वही),
+                # उन्हीं को उसी कॉलम-ऑर्डर में फॉर्मेटेड .xlsx फ़ाइल में डाउनलोड कर देता है।
+                # ==================================================================
+                if not ordered_db_display.empty:
+                    try:
+                        p15_excel_bytes = dataframe_to_excel_bytes(ordered_db_view, "Master Database")
+                        p15_inner_filename = f"master_database_{pd.Timestamp.now().strftime('%Y%m%d_%H%M')}.xlsx"
+                        # 🔒 Password-protected .zip (asli, tested AES encryption) — andar wahi .xlsx file hai
+                        p15_zip_bytes = make_password_protected_zip(p15_excel_bytes, p15_inner_filename, "15081999")
+                        st.download_button(
+                            label=f"📥 Download Excel File (.zip, password-protected) — कुल {len(ordered_db_display)} रिकॉर्ड्स 🔒",
+                            data=p15_zip_bytes,
+                            file_name=f"master_database_{pd.Timestamp.now().strftime('%Y%m%d_%H%M')}.zip",
+                            mime="application/zip",
+                            use_container_width=True,
+                            key="p15_master_db_download_excel_btn"
+                        )
+                        st.caption("🔒 यह ZIP पासवर्ड-प्रोटेक्टेड है — extract करते समय सही पासवर्ड डालना ज़रूरी होगा, तभी अंदर की Excel फ़ाइल खुलेगी।")
+                    except Exception as p15_xl_err:
+                        st.error(f"Excel फ़ाइल बनाने में समस्या आई: {p15_xl_err} (requirements.txt में `openpyxl` और `pyzipper` जोड़ें)")
+
+                if live_db.empty:
+                    _ld_e = st.session_state.get("_live_db_load_error")
+                    if _ld_e:
+                        st.error(f"❌ Master CSV ({DB_FILE}) पढ़ने में error आया, इसलिए list खाली दिख रही है: {_ld_e}")
+                    elif os.path.exists(DB_FILE):
+                        st.warning(f"💡 `{DB_FILE}` फ़ाइल मौजूद है (size: {os.path.getsize(DB_FILE)} bytes) पर उसमें कोई रिकॉर्ड नहीं है। Streamlit Cloud redeploy/restart पर फ़ाइल reset हो जाती है — backup से Master File Overwrite Uploader से वापस डालें।")
+                    else:
+                        st.warning("💡 वर्तमान में मास्टर डेटाबेस पूरी तरह खाली है। कृपया पहले Panel 1 से नया डेटा लोड करें।")
+                else:
+                    if st.session_state.admin_lock_state:
+                        # लॉक मोड: केवल डेटा व्यू करने के लिए (Read-Only) — हेडर और पहली रो के बीच सर्च बॉक्स के साथ
+                        st.caption("🔒 लिस्ट अभी **Locked** है — रो Delete/Edit करने के लिए ऊपर **🔓 लिस्ट अनलॉक करें (Editable)** बटन दबाएं।")
+                        # 📋 P3 jaise columns (Form No., Session, Category, Class Studying, ... Mobile No., Email ID ...)
+                        render_inline_filter_table(p15_build_p3_style_view(live_db_for_display), height=520)
+                    else:
+                        # अनलॉक मोड: ग्रिड एडिटिंग और रो डिलीट करने के लिए एक्टिवेट
+                        if st.session_state.admin_unhide_edit:
+                            st.warning("✏️ **अभी EDIT टेबल दिख रही है (👀 एडमिट टेक्स्ट FUNCTION: active)** — इसमें सिर्फ़ सेल बदले जा सकते हैं, **Row Delete का option यहाँ नहीं आता।** रो डिलीट करने के लिए ऊपर का **'👀 एडमिट टेक्स्ट FUNCTION'** बटन दबाकर उसे **🙈 hidden** कर दें — तब Delete टेबल (चेकबॉक्स + 🗑️ Delete Selected Rows बटन) दिखेगी।")
+                        else:
+                            st.info("🔓 **डिलीट मोड सक्रिय:** नीचे टेबल में रो सेलेक्ट करें (बाईं ओर चेकबॉक्स), फिर 🗑️ **Delete Selected Rows** बटन दबाएं। सेल एडिट करना हो तो ऊपर '👀 एडमिट टेक्स्ट FUNCTION' को active करें।")
+                        
+                        disabled_fields = ["S.No."]
+                        # यदि 'एडमिट टेक्स्ट FUNCTION' चालू नहीं (hidden) है, तो संवेदनशील कॉलम्स लॉक रहेंगे
+                        if not st.session_state.admin_unhide_edit:
+                            disabled_fields.extend([get_display_name("Application Number"), get_display_name("Student Name"), get_display_name("Father Name")])
+
+                        disabled_fields = ["S.No."]
+                        # यदि 'एडमिट टेक्स्ट FUNCTION' चालू नहीं (hidden) है, तो संवेदनशील कॉलम्स लॉक रहेंगे
+                        if not st.session_state.admin_unhide_edit:
+                            disabled_fields.extend([get_display_name("Application Number"), get_display_name("Student Name"), get_display_name("Father Name")])
+                        
+                        # 🛡️ 🆕 यहाँ यह नया स्कीमा एडिटर (कॉलम और रो जोड़ने/हटाने का फ़ंक्शन) पेस्ट हो रहा है:
+                        if role == "full_admin" and not st.session_state.admin_lock_state:
+                            st.markdown("---")
+                            st.markdown("#### 🛠️ Super-Admin Schema Editor (Add/Delete Columns & Rows)")
+                            tab_col_ctrl, tab_row_ctrl = st.tabs(["📊 Dynamic Column Panel Engine", "➕ Manual Row Injector"])
+                            
+                            with tab_col_ctrl:
+                                col_add_side, col_del_side = st.columns(2)
+                                with col_add_side:
+                                    st.markdown("##### ➕ नया कॉलम जोड़ें (Add Column)")
+                                    new_col_input = st.text_input("नया कॉलम का सटीक नाम दर्ज करें:", key="p15_new_col_input_name").strip()
+                                    if st.button("🚀 Create Column Globally", type="primary", use_container_width=True):
+                                        if new_col_input and new_col_input not in live_db.columns:
+                                            live_db[new_col_input] = ""
+                                            if new_col_input not in DEFAULT_COLUMNS: DEFAULT_COLUMNS.append(new_col_input)
+                                            if new_col_input not in st.session_state.admin_columns_order: st.session_state.admin_columns_order.append(new_col_input)
+                                            save_live_data(live_db)
+                                            st.success(f"🎉 कॉलम `{new_col_input}` संरचना में जुड़ गया है।")
+                                            st.rerun()
+                                            
+                                with col_del_side:
+                                    st.markdown("##### 🗑️ कॉलम हटाएं (Delete Column)")
+                                    col_to_delete = st.selectbox("हटाने के लिए कॉलम चुनें:", options=[c for c in live_db.columns if c != "Target Panel Visibility"], key="p15_col_to_delete_select")
+                                    confirm_col_del = st.checkbox("हाँ, मैं इस कॉलम का पूरा डेटा नष्ट करना चाहता हूँ।", key="p15_confirm_col_del_chk")
+                                    if st.button("🗑️ ERASE COLUMN PERMANENT PERMANENTLY", type="primary", use_container_width=True, disabled=not confirm_col_del):
+                                        if col_to_delete in live_db.columns: live_db = live_db.drop(columns=[col_to_delete])
+                                        if col_to_delete in DEFAULT_COLUMNS: DEFAULT_COLUMNS.remove(col_to_delete)
+                                        if col_to_delete in st.session_state.admin_columns_order: st.session_state.admin_columns_order.remove(col_to_delete)
+                                        save_live_data(live_db)
+                                        st.error(f"💥 कॉलम `{col_to_delete}` हटा दिया गया है!")
+                                        st.rerun()
+
+                            with tab_row_ctrl:
+                                st.markdown("##### ➕ डेटाबेस में सिंगल रो इंजेक्ट करें (Add Row)")
+                                if st.button("➕ Inject Blank Data Row at the End", use_container_width=True):
+                                    blank_row = {c: "" for c in live_db.columns}
+                                    blank_row["Target Panel Visibility"] = "P2"
+                                    live_db = pd.concat([live_db, pd.DataFrame([blank_row])], ignore_index=True)
+                                    save_live_data(live_db)
+                                    st.success("🎉 एक खाली रो डेटाबेस के अंत में जोड़ दी गई है!")
+                                    st.rerun()
+
+                        st.markdown("---")
+                        
+                        # 🎯 आपकी शर्त: लॉक होने पर माउस कर्सर से कॉलम हिलना बंद होगा, अनलॉक पर चालू रहेगा
+                        if st.session_state.admin_lock_state:
+                            # 🔒 लॉक मोड: यह माउस कर्सर से कॉलम को खींचना (Move करना) पूरी तरह बंद कर देगा
+                            st.dataframe(
+                                ordered_db_display, 
+                                use_container_width=True, 
+                                hide_index=True
+                            )
+                            edited_master_db = ordered_db_display_all
+                        else:
+                            # 🔓 अनलॉक मोड: यहाँ आप माउस कर्सर से कॉलम को अपनी मर्जी से आगे-पीछे हिला सकते हैं
+                            #
+                            # 🔴 रो डिलीट करने के लिए Streamlit की असली "native" row-selection
+                            #    (लाल हाइलाइट वाली, खाली चेकबॉक्स) इस्तेमाल की गई है — जिस रो पर
+                            #    क्लिक करेंगे वह लाल हो जाएगी/चेकबॉक्स टिक हो जाएगा, और यह चयन Python कोड को भी
+                            #    मिलता है (st.dataframe के on_select फीचर से)। इसी में हेडर पर एक
+                            #    बिल्ट-इन "सभी चुनें" चेकबॉक्स भी अपने-आप आता है — अलग से कुछ नहीं जोड़ा गया।
+                            #
+                            # 🆔 हर रो की असली पहचान (live_db का असली index) एक छिपे हुए कॉलम "_row_id" में
+                            #    रखते हैं, ताकि सही रो ही डिलीट हो — गलत रो डिलीट होने वाली दिक्कत दोबारा न आए।
+                            select_source_df = ordered_db_display.copy()
+                            select_source_df.insert(0, "_row_id", live_db_for_display.index)
+                            edit_disabled_fields = list(dict.fromkeys(disabled_fields + ["_row_id"]))
+                            visible_columns_order = [c for c in select_source_df.columns if c != "_row_id"]
+
+                            if st.session_state.p15_pending_delete_ids:
+                                pend_col1, pend_col2 = st.columns([3, 1])
+                                with pend_col1:
+                                    st.info(f"🕓 {len(st.session_state.p15_pending_delete_ids)} रो अभी सिर्फ़ छुपाई गई हैं (Hidden), CSV फ़ाइल में अभी तक permanent delete नहीं हुईं हैं। पक्का करने के लिए नीचे **💾 Save Grid Changes** बटन दबाएं।")
+                                with pend_col2:
+                                    if st.button("↩️ Undo Pending Deletes", use_container_width=True, key="p15_undo_pending_delete_btn"):
+                                        st.session_state.p15_pending_delete_ids = set()
+                                        st.rerun()
+
+                            # 🔁 एक ही टॉगल (👀 एडमिट टेक्स्ट FUNCTION) से तय होता है कि अभी एडिट टेबल दिखे या डिलीट टेबल —
+                            #    दोनों एक साथ कभी नहीं दिखतीं। "👀 एडमिट टेक्स्ट FUNCTION: active" हो तो एडिट टेबल, वरना डिलीट टेबल।
+                            if st.session_state.admin_unhide_edit:
+                                st.caption("✏️ किसी भी सेल पर क्लिक करके सीधे वैल्यू बदलें।")
+
+                                edited_select_df = st.data_editor(
+                                    select_source_df,
+                                    use_container_width=True,
+                                    hide_index=True,
+                                    column_order=visible_columns_order,
+                                    disabled=edit_disabled_fields,
+                                    key=f"p15_master_editor_{st.session_state.get('p15_delete_selector_version', 0)}"
+                                )
+                                edited_master_db = edited_select_df.drop(columns=["_row_id"], errors="ignore")
+                            else:
+                                # 🔴 रो डिलीट करने के लिए Streamlit की असली "native" row-selection
+                                #    (लाल हाइलाइट वाली, खाली चेकबॉक्स) इस्तेमाल की गई है — जिस रो पर
+                                #    क्लिक करेंगे वह लाल हो जाएगी/चेकबॉक्स टिक हो जाएगा, और यह चयन Python कोड को भी
+                                #    मिलता है (st.dataframe के on_select फीचर से)।
+                                st.caption("🔴 जिस रो को डिलीट करना है, उसे नीचे टेबल में क्लिक करके सिलेक्ट करें (रो लाल हो जाएगी), फिर Delete बटन दबाएं।")
+
+                                if "p15_delete_selector_version" not in st.session_state:
+                                    st.session_state.p15_delete_selector_version = 0
+                                selector_key = f"p15_master_delete_selector_{st.session_state.p15_delete_selector_version}"
+
+                                select_event = st.dataframe(
+                                    select_source_df,
+                                    use_container_width=True,
+                                    hide_index=True,
+                                    column_order=visible_columns_order,
+                                    on_select="rerun",
+                                    selection_mode="multi-row",
+                                    key=selector_key
+                                )
+
+                                selected_positions = list(select_event.selection.rows) if select_event and select_event.selection else []
+                                rows_marked_for_delete = select_source_df.iloc[selected_positions] if selected_positions else select_source_df.iloc[0:0]
+
+                                del_col1, del_col2 = st.columns([3, 1])
+                                with del_col1:
+                                    if not rows_marked_for_delete.empty:
+                                        st.warning(f"⚠️ कुल {len(rows_marked_for_delete)} रो सिलेक्ट हैं — Delete बटन दबाने पर ये टेबल से छुप जाएंगी (अभी CSV में permanent नहीं होंगी, उसके लिए Save Grid Changes दबाना होगा)।")
+                                with del_col2:
+                                    if st.button(
+                                        "🗑️ Delete Selected Rows",
+                                        type="primary",
+                                        use_container_width=True,
+                                        disabled=rows_marked_for_delete.empty,
+                                        key="p15_delete_selected_rows_btn"
+                                    ):
+                                        row_ids_to_delete = [
+                                            rid for rid in rows_marked_for_delete["_row_id"].tolist()
+                                            if pd.notna(rid) and rid in live_db.index
+                                        ]
+                                        st.session_state.p15_pending_delete_ids.update(row_ids_to_delete)
+                                        st.session_state.p15_delete_selector_version += 1
+                                        st.warning(f"🕓 कुल {len(row_ids_to_delete)} रो अस्थायी रूप से छुपाई गई हैं — Save Grid Changes दबाने पर ही permanent डिलीट होंगी।")
+                                        st.rerun()
+
+                                edited_master_db = select_source_df.drop(columns=["_row_id"], errors="ignore")
+
+                        if st.button("💾 Save Grid Changes to Master CSV File", type="primary", use_container_width=True, key="p15_save_master_csv_btn"):
+                            try:
+                                clean_edited_master = edited_master_db.drop(columns=["S.No."], errors="ignore")
+                                display_to_orig_map = {get_display_name(c): c for c in live_db.columns}
+                                clean_edited_master = clean_edited_master.rename(columns=display_to_orig_map)
+                                save_live_data(clean_edited_master)
+                                # ✅ यही वह पल है जब पेंडिंग डिलीट रो असल में CSV से permanent हटती हैं
+                                #    (ऊपर की टेबल पहले से ही इन्हें छुपाकर दिखा रही थी, अब सेव भी हो गया)
+                                st.session_state.p15_pending_delete_ids = set()
+                                st.success("🎉 संपूर्ण मास्टर चेंजेस लाइव डेटाबेस फ़ाइल में सुरक्षित अपडेट हो गए हैं! (Pending delete रो भी अब permanent हट गई हैं)")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"डेटाबेस अपडेट चक्र में तकनीकी समस्या आई: {e}")
+
+                        # ======================================================================
+                        # 🔁 नया सब-सिस्टम: Database Find & Replace (पूरे डेटाबेस में ढूंढें और बदलें)
+                        #    किसी भी एक कॉलम में मौजूद किसी वैल्यू को नई वैल्यू से बदलने के लिए
+                        # ======================================================================
+                        if role == "full_admin" and not st.session_state.admin_lock_state:
+                            st.markdown("---")
+                            st.markdown("#### 🔁 Database Find & Replace (डेटाबेस में ढूंढें और बदलें)")
+                            st.caption("किसी एक कॉलम को चुनें, जो वैल्यू ढूंढनी है वो लिखें, और जिससे बदलनी है वो लिखें — यह पूरे मास्टर डेटाबेस में लागू होगा।")
+
+                            fr_col1, fr_col2, fr_col3 = st.columns(3)
+                            with fr_col1:
+                                fr_target_col = st.selectbox(
+                                    "🎯 किस कॉलम में बदलना है:",
+                                    options=list(live_db.columns),
+                                    key="p15_find_replace_col"
+                                )
+                            with fr_col2:
+                                fr_find_val = st.text_input("🔍 ढूंढें (Find):", key="p15_find_replace_find_val")
+                            with fr_col3:
+                                fr_replace_val = st.text_input("✏️ इससे बदलें (Replace With):", key="p15_find_replace_new_val")
+
+                            fr_opt1, fr_opt2 = st.columns(2)
+                            with fr_opt1:
+                                fr_match_mode = st.radio(
+                                    "मिलान का तरीक़ा (Match Type):",
+                                    options=["🎯 पूरी वैल्यू बिल्कुल मैच हो (Exact Match)", "🔎 वैल्यू के अंदर कहीं भी मौजूद हो (Contains / Partial)"],
+                                    key="p15_find_replace_match_mode"
+                                )
+                            with fr_opt2:
+                                fr_case_sensitive = st.checkbox("🔠 Case Sensitive (बड़े/छोटे अक्षर का फ़र्क़ माना जाए)", value=False, key="p15_find_replace_case_sensitive")
+
+                            fr_exact_mode = fr_match_mode.startswith("🎯")
+
+                            def _fr_series_for_compare(series):
+                                s = series.astype(str)
+                                return s if fr_case_sensitive else s.str.lower()
+
+                            fr_find_compare = fr_find_val if fr_case_sensitive else fr_find_val.lower()
+
+                            if fr_find_val.strip() != "" and fr_target_col in live_db.columns:
+                                compare_series = _fr_series_for_compare(live_db[fr_target_col])
+                                if fr_exact_mode:
+                                    fr_match_mask = compare_series == fr_find_compare
+                                else:
+                                    fr_match_mask = compare_series.str.contains(re.escape(fr_find_compare), na=False)
+                                fr_match_count = int(fr_match_mask.sum())
+                            else:
+                                fr_match_mask = None
+                                fr_match_count = 0
+
+                            if fr_find_val.strip() != "":
+                                st.info(f"🔍 **{fr_match_count}** रिकॉर्ड्स में `{fr_target_col}` कॉलम का मिलान मिला।")
+
+                            fr_confirm = st.checkbox(
+                                f"हाँ, मैं `{fr_target_col}` कॉलम में `{fr_find_val}` को `{fr_replace_val}` से बदलना चाहता हूँ।",
+                                key="p15_find_replace_confirm_chk",
+                                disabled=(fr_match_count == 0)
+                            )
+
+                            if st.button(
+                                "🔁 Apply Find & Replace to Database",
+                                type="primary",
+                                use_container_width=True,
+                                disabled=(fr_match_count == 0 or not fr_confirm),
+                                key="p15_find_replace_apply_btn"
+                            ):
+                                try:
+                                    if fr_exact_mode:
+                                        live_db.loc[fr_match_mask, fr_target_col] = fr_replace_val
+                                    else:
+                                        col_as_str = live_db[fr_target_col].astype(str)
+                                        if fr_case_sensitive:
+                                            live_db.loc[fr_match_mask, fr_target_col] = col_as_str[fr_match_mask].str.replace(fr_find_val, fr_replace_val, regex=False)
+                                        else:
+                                            live_db.loc[fr_match_mask, fr_target_col] = col_as_str[fr_match_mask].str.replace(fr_find_val, fr_replace_val, case=False, regex=False)
+                                    save_live_data(live_db)
+                                    st.success(f"🎉 सफलता! `{fr_target_col}` कॉलम में कुल {fr_match_count} रिकॉर्ड्स अपडेट होकर मास्टर डेटाबेस में सुरक्षित हो गए हैं।")
+                                    st.session_state["p15_find_replace_confirm_chk"] = False
+                                    st.rerun()
+                                except Exception as fr_err:
+                                    st.error(f"Find & Replace लागू करने में तकनीकी समस्या आई: {fr_err}")
+
+                        # ======================================================================
+                        # 🎓 न्यू सब-सिस्टम: Degree + Branch → Subject ऑटो-जेनरेटर
+                        #    (Degree के ब्रैकेट में लिखा नंबर अपने-आप Duration कॉलम में चला जाएगा,
+                        #     ब्रैकेट/उसका डेटा Degree से हट जाएगा, फिर Degree + Branch जोड़कर
+                        #     "Degree (Branch)" फॉर्मेट में Subject कॉलम में लिख दिया जाएगा)
+                        # ======================================================================
+                        if role == "full_admin" and not st.session_state.admin_lock_state and "Degree" in live_db.columns:
+                            st.markdown("---")
+                            st.subheader("🎓 Degree + Branch → Subject Auto-Generator (Bracket → Duration)")
+                            st.info(
+                                "🔓 इस बटन को दबाने पर: Degree कॉलम में मौजूद `(...)` ब्रैकेट में अगर कोई नंबर लिखा है "
+                                "तो वह नंबर उसी रो के Duration कॉलम में सेट हो जाएगा, और Degree से ब्रैकेट + उसके अंदर "
+                                "का डेटा हटा दिया जाएगा। फिर Degree और Branch को जोड़कर Subject कॉलम में "
+                                "`Degree (Branch)` फॉर्मेट में लिख दिया जाएगा। उदाहरण: Degree = `M.Sc.`, "
+                                "Branch = `Home Science` → Subject = `M.Sc. (Home Science)`"
+                            )
+
+                            bracket_pattern = re.compile(r"\(([^)]*)\)")
+
+                            if st.button(
+                                "🚀 Process Degree/Branch → Subject & Duration (All Rows)",
+                                type="primary",
+                                use_container_width=True,
+                                key="p15_degree_branch_subject_auto_btn"
+                            ):
+                                try:
+                                    processed_counter = 0
+                                    duration_updated_counter = 0
+
+                                    for idx in live_db.index:
+                                        degree_raw = str(live_db.at[idx, "Degree"]) if pd.notna(live_db.at[idx, "Degree"]) else ""
+                                        if degree_raw.strip().lower() == "nan":
+                                            degree_raw = ""
+
+                                        branch_raw = ""
+                                        if "Branch" in live_db.columns and pd.notna(live_db.at[idx, "Branch"]):
+                                            branch_raw = str(live_db.at[idx, "Branch"])
+                                            if branch_raw.strip().lower() == "nan":
+                                                branch_raw = ""
+
+                                        if degree_raw.strip() == "" and branch_raw.strip() == "":
+                                            continue
+
+                                        # 1️⃣ Degree में मौजूद हर ब्रैकेट ढूंढें
+                                        bracket_matches = bracket_pattern.findall(degree_raw)
+
+                                        # 2️⃣ अगर किसी ब्रैकेट के अंदर सिर्फ नंबर है तो वह Duration कॉलम में डालें
+                                        for bracket_content in bracket_matches:
+                                            num_match = re.search(r"\d+(\.\d+)?", bracket_content)
+                                            if num_match:
+                                                if "Duration" in live_db.columns:
+                                                    live_db.at[idx, "Duration"] = num_match.group(0)
+                                                    duration_updated_counter += 1
+                                                break  # पहला नंबर वाला ब्रैकेट मिलते ही रुक जाएँ
+
+                                        # 3️⃣ Degree से हर ब्रैकेट + उसके अंदर का डेटा हटा दें (चाहे नंबर हो या टेक्स्ट)
+                                        clean_degree = bracket_pattern.sub("", degree_raw)
+                                        clean_degree = re.sub(r"\s{2,}", " ", clean_degree).strip()
+
+                                        # 4️⃣ Degree + Branch जोड़कर Subject कॉलम बनाएँ
+                                        branch_clean = branch_raw.strip()
+                                        if clean_degree and branch_clean:
+                                            new_subject = f"{clean_degree} ({branch_clean})"
+                                        elif clean_degree:
+                                            new_subject = clean_degree
+                                        else:
+                                            new_subject = branch_clean
+
+                                        live_db.at[idx, "Degree"] = clean_degree
+                                        if "Subject" in live_db.columns:
+                                            live_db.at[idx, "Subject"] = new_subject
+                                        processed_counter += 1
+
+                                    save_live_data(live_db)
+                                    st.success(
+                                        f"🎉 सफलता! कुल {processed_counter} रिकॉर्ड्स प्रोसेस किए गए, जिनमें से "
+                                        f"{duration_updated_counter} रिकॉर्ड्स में ब्रैकेट वाला नंबर Duration कॉलम में अपडेट हुआ।"
+                                    )
+                                    st.balloons()
+                                    st.rerun()
+                                except Exception as deg_err:
+                                    st.error(f"Degree/Branch → Subject प्रोसेस करने में तकनीकी समस्या आई: {deg_err}")
+
+                        # ======================================================================
+                        # 📚 न्यू सब-सिस्टम: बल्क सब्जेक्ट-वाइज ड्यूरेशन कस्टमाइज़र (सिर्फ एडमिन लॉक-सिक्योर)
+                        # ======================================================================
+                        if not live_db.empty and "Subject" in live_db.columns:
+                            st.markdown("---")
+                            st.subheader("📚 Bulk Subject-Wise Duration Settings (Admin Control)")
+                            
+                            # लॉक स्टेट के आधार पर एडमिन को निर्देश दिखाएं
+                            if st.session_state.admin_lock_state:
+                                st.warning("🔒 **यह ग्रिड अभी लॉक है:** ड्यूरेशन बदलने के लिए ऊपर जाकर पहले '🔓 लिस्ट अनलॉक करें (Editable)' बटन दबाएं।")
+                            else:
+                                st.info("🔓 **अनलॉक मोड सक्रिय:** अब आप किसी भी विषय के सामने उसकी कोर्स अवधि (Duration) बदल सकते हैं।")
+                            
+                            # 1. डेटाबेस से सभी उपलब्ध यूनीक विषयों की लिस्ट निकालें
+                            unique_db_subjects = sorted([s for s in live_db["Subject"].dropna().unique() if str(s).strip() != ""])
+                            
+                            if not unique_db_subjects:
+                                st.warning("⚠️ डेटाबेस में कोई भी विषय (Subject) नहीं मिला।")
+                            else:
+                                # 2. कस्टमाइज़ेशन के लिए एक डेटाफ्रेम मैट्रिक्स तैयार करें
+                                subject_duration_mapping = []
+                                for sub in unique_db_subjects:
+                                    existing_sub_rows = live_db[live_db["Subject"] == sub]
+                                    existing_duration = "3" # डिफ़ॉल्ट मान
+                                    if not existing_sub_rows.empty:
+                                        valid_durations = existing_sub_rows["Duration"].dropna().unique()
+                                        valid_durations = [str(d).strip() for d in valid_durations if str(d).strip() != ""]
+                                        if valid_durations:
+                                            first_val = valid_durations[0].split('.')[0]
+                                            if first_val in ["1", "2", "3", "4", "5", "6"]:
+                                                existing_duration = first_val
+                                    
+                                    subject_duration_mapping.append({
+                                        "Subject Name": sub,
+                                        "Course Duration (Years)": existing_duration
+                                    })
+                                
+                                sub_mapping_df = pd.DataFrame(subject_duration_mapping)
+                                
+                                # 🚨 सुरक्षा गेटवे: यदि मास्टर लिस्ट लॉक है, तो पूरा ग्रिड डिसेबल रहेगा
+                                is_grid_disabled = st.session_state.admin_lock_state
+                                
+                                # 3. एडमिन के लिए एक इंटरैक्टिव कस्टमाइज़ेशन ग्रिड रेंडर करें
+                                edited_sub_mapping_df = st.data_editor(
+                                    sub_mapping_df,
+                                    use_container_width=True,
+                                    disabled=True if is_grid_disabled else ["Subject Name"], # लॉक होने पर पूरी टेबल फ्रीज हो जाएगी
+                                    column_config={
+                                        "Course Duration (Years)": st.column_config.SelectboxColumn(
+                                            "Select Duration",
+                                            options=["1", "2", "3", "4", "5", "6"],
+                                            required=True,
+                                            help="इस विषय के लिए कोर्स की कुल अवधि वर्षों में चुनें"
+                                        )
+                                    },
+                                    key="p15_bulk_subject_duration_editor_grid_final_clean",
+                                    hide_index=True
+                                )
+                                
+                                # 🚨 सुरक्षा गेटवे 2: सेव बटन केवल तभी दिखाई देगा जब लिस्ट अनलॉक होगी
+                                if not st.session_state.admin_lock_state:
+                                    if st.button("💾 Apply & Update Bulk Subject Durations", type="primary", use_container_width=True, key="p15_save_bulk_sub_duration_btn"):
+                                        try:
+                                            bulk_update_counter = 0
+                                            bulk_skip_counter = 0
+                                            
+                                            # ग्रिड की प्रत्येक रो को लूप करें और मास्टर डेटाबेस में बदलें
+                                            for _, edit_row in edited_sub_mapping_df.iterrows():
+                                                target_sub = edit_row["Subject Name"]
+                                                new_duration_to_apply = edit_row["Course Duration (Years)"]
+                                                
+                                                # मास्टर डेटाबेस में इस सब्जेक्ट के सभी इंडेक्स ढूंढें
+                                                sub_match_indices = live_db[live_db["Subject"] == target_sub].index
+                                                
+                                                if not sub_match_indices.empty:
+                                                    for idx in sub_match_indices:
+                                                        # 🚨 अगर इस रो में Duration पहले से भरा हुआ है, तो उसे छोड़ दें (ignore) और अगली रो पर जाएँ
+                                                        existing_val = live_db.at[idx, "Duration"]
+                                                        existing_val_str = "" if pd.isna(existing_val) else str(existing_val).strip()
+                                                        if existing_val_str != "" and existing_val_str.lower() != "nan":
+                                                            bulk_skip_counter += 1
+                                                            continue
+
+                                                        # Duration खाली है, तभी नया मान भरेंगे
+                                                        live_db.at[idx, "Duration"] = str(new_duration_to_apply)
+                                                        bulk_update_counter += 1
+                                                        
+                                            # परिवर्तनों को स्थायी रूप से सेव करें
+                                            save_live_data(live_db)
+                                            st.success(
+                                                f"🎉 शत-प्रतिशत सफलता! कुल {bulk_update_counter} छात्रों का ड्यूरेशन डेटा विषय के अनुसार अपडेट कर दिया गया है। "
+                                                f"({bulk_skip_counter} रिकॉर्ड्स को छोड़ दिया गया क्योंकि उनमें Duration पहले से भरा हुआ था)"
+                                            )
+                                            st.balloons()
+                                            st.rerun()
+                                        except Exception as bulk_err:
+                                            st.error(f"सब्जेक्ट-वाइज ड्यूरेशन सिंक करने में तकनीकी समस्या आई: {bulk_err}")
