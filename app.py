@@ -206,7 +206,7 @@ def _p7_f7_ocr_image(data_url, n_papers):
 # ==========================================================
 # ⚙️ स्टेप 1: पेज का लेआउट सेट करें और डिफ़ॉल्ट थीम्स बनाएं
 # ==========================================================
-st.set_page_config(layout="wide", page_title="Permanent Shared Live Database")
+st.set_page_config(layout="wide", page_title="Moot Court — Secure Gateway", page_icon="⚖️")
 
 # ==========================================================
 # 🔄 UNIVERSAL UPLOAD CONVERTER: XLS / XLSX  ->  CSV  ->  DataFrame
@@ -3983,22 +3983,94 @@ if st.session_state.user_role is None:
     mantra_font_px = int(st.session_state.pre_login_config.get("header_mantra_font_size", 24))  # 🟢 FONT SIZE OPTION
     title_font_px = int(st.session_state.pre_login_config.get("header_title_font_size", 32))    # 🟢 FONT SIZE OPTION
     
+    # ⚖️ ======== MOOT COURT THEME (sirf login screen par) ========
+    st.markdown("""<style>
+@import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@600;700;800&family=Cormorant+Garamond:wght@500;600;700&display=swap');
+:root{--mc-burg:#2B0A12;--mc-burg2:#5A1424;--mc-gold:#C9A227;--mc-gold2:#E9C989;--mc-paper:#F4EFE6;}
+[data-testid="stAppViewContainer"], .main, body{
+  background:
+    radial-gradient(circle at 15% 0%, rgba(201,162,39,.12), transparent 40%),
+    radial-gradient(circle at 100% 100%, rgba(90,20,36,.10), transparent 45%),
+    var(--mc-paper) !important;}
+/* ---------- Hero ---------- */
+.mc-hero{position:relative;overflow:hidden;display:flex;align-items:center;gap:22px;padding:22px 28px;margin:0 0 18px 0;border-radius:18px;
+  background:linear-gradient(135deg,#2B0A12 0%,#5A1424 58%,#3A0F1B 100%);border:1.5px solid var(--mc-gold);border-bottom:5px solid var(--mc-gold);
+  box-shadow:0 14px 36px rgba(43,10,18,.38);}
+.mc-hero:before{content:"";position:absolute;inset:0;pointer-events:none;
+  background:repeating-linear-gradient(90deg,rgba(233,201,137,.06) 0 3px,transparent 3px 46px);}
+.mc-hero:after{content:"";position:absolute;left:0;right:0;top:0;height:6px;
+  background:repeating-linear-gradient(90deg,var(--mc-gold) 0 14px,transparent 14px 22px);opacity:.55;}
+.mc-logo{position:relative;z-index:1;flex-shrink:0;display:flex;align-items:center;justify-content:center;overflow:hidden;border-radius:14px;
+  background:#FFFDF7;border:2.5px solid var(--mc-gold);box-shadow:0 0 0 4px rgba(201,162,39,.22),0 6px 16px rgba(0,0,0,.4);}
+.mc-titles{position:relative;z-index:1;flex:1;min-width:0;text-align:center;}
+.mc-mantra{font-family:'Cormorant Garamond','Noto Sans Devanagari',serif;font-weight:700;color:var(--mc-gold2);letter-spacing:.6px;}
+.mc-title{font-family:'Cinzel',Georgia,serif;font-weight:800;color:#fff;letter-spacing:6px;line-height:1.1;margin:4px 0 2px;text-shadow:0 3px 14px rgba(0,0,0,.5);}
+.mc-sub{font-family:'Inter',sans-serif;font-size:13.5px;color:rgba(255,255,255,.72);letter-spacing:.5px;}
+.mc-rule{display:flex;align-items:center;gap:10px;justify-content:center;margin:9px auto 5px;max-width:340px;color:var(--mc-gold2);font-size:16px;}
+.mc-rule span{flex:1;height:1.5px;background:linear-gradient(90deg,transparent,var(--mc-gold),transparent);}
+.mc-tag{font-family:'Cinzel',serif;font-size:11.5px;letter-spacing:3px;color:var(--mc-gold2);text-transform:uppercase;}
+.mc-emblem{position:relative;z-index:1;flex-shrink:0;opacity:.95;filter:drop-shadow(0 4px 8px rgba(0,0,0,.45));}
+@media(max-width:700px){.mc-hero{flex-direction:column;text-align:center;padding:18px}.mc-emblem{display:none}.mc-title{letter-spacing:3px;font-size:26px !important}}
+/* ---------- Open-login button ---------- */
+.st-key-mc_open_btn button{height:56px;border-radius:12px !important;border:1.5px solid var(--mc-gold) !important;
+  background:linear-gradient(135deg,#2B0A12,#5A1424) !important;box-shadow:0 8px 22px rgba(43,10,18,.35) !important;}
+.st-key-mc_open_btn button p{color:var(--mc-gold2) !important;font-family:'Cinzel',serif !important;font-weight:700 !important;font-size:16px !important;letter-spacing:1.5px;}
+.st-key-mc_open_btn button:hover{transform:translateY(-2px);box-shadow:0 12px 28px rgba(201,162,39,.35) !important;}
+/* ---------- Login card ---------- */
+.mc-divider{display:flex;align-items:center;gap:12px;max-width:640px;margin:18px auto 14px;color:#5A1424;font-size:20px;}
+.mc-divider span{flex:1;height:2px;background:linear-gradient(90deg,transparent,var(--mc-gold),transparent);}
+.st-key-mc_login_card{max-width:640px;margin:0 auto 26px;padding:26px 30px 22px;border-radius:20px;
+  background:linear-gradient(160deg,#2B0A12 0%,#4A1220 55%,#3A0F1B 100%);border:1.5px solid var(--mc-gold);
+  box-shadow:0 20px 48px rgba(43,10,18,.42),inset 0 0 0 5px rgba(201,162,39,.10);}
+.mc-card-head{display:flex;align-items:center;gap:14px;margin:0 0 18px;padding-bottom:14px;border-bottom:1px solid rgba(233,201,137,.35);}
+.mc-card-ic{width:48px;height:48px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-size:22px;flex-shrink:0;
+  background:linear-gradient(135deg,#E9C989,#C9A227);box-shadow:0 4px 12px rgba(0,0,0,.4);}
+.mc-card-t{font-family:'Cinzel',serif;font-weight:700;font-size:19px;color:#fff;letter-spacing:1px;}
+.mc-card-s{font-size:12.5px;color:rgba(233,201,137,.85);margin-top:2px;font-style:italic;}
+.st-key-mc_login_card label p{color:var(--mc-gold2) !important;font-weight:600 !important;letter-spacing:.3px;}
+.st-key-mc_login_card input,
+.st-key-mc_login_card div[data-baseweb="select"] > div{background:#FFFDF7 !important;color:#2B0A12 !important;
+  border:1.5px solid var(--mc-gold) !important;border-radius:10px !important;}
+.st-key-mc_login_card div[data-baseweb="select"] *{color:#2B0A12 !important;}
+.st-key-mc_login_card input:focus{box-shadow:0 0 0 3px rgba(233,201,137,.45) !important;}
+.st-key-mc_login_card button{height:48px;border-radius:11px !important;}
+.st-key-mc_login_card button p{color:inherit !important;font-weight:700 !important;}
+.st-key-mc_login_card button[kind="primary"]{background:linear-gradient(135deg,#F0D48A,#C9A227) !important;color:#2B0A12 !important;border:none !important;
+  box-shadow:0 6px 16px rgba(0,0,0,.35) !important;}
+.st-key-mc_login_card button[kind="primary"]:hover{filter:brightness(1.07);transform:translateY(-1px);}
+.st-key-mc_login_card button[kind="secondary"]{background:transparent !important;color:var(--mc-gold2) !important;border:1.5px solid var(--mc-gold) !important;}
+.st-key-mc_login_card button[kind="secondary"]:hover{background:rgba(233,201,137,.12) !important;}
+</style>""", unsafe_allow_html=True)
+
     if show_header:
         img_base64 = get_image_base64(logo_file_path)
-        
-        # 🎨 यहाँ लोगो पर 'box-shadow' बॉर्डर और मंत्र को 'font-weight: bold' किया गया है
-        header_html = f"""
-        <div style="display: flex; align-items: center; gap: 20px; margin-bottom: 20px; font-family: 'Poppins','Inter',sans-serif; background: linear-gradient(135deg, #FFFFFF 0%, #F5F7FA 100%); border: 1px solid #DCE3EC; border-radius: 12px; padding: 16px 20px;">
-            <div style="flex-shrink: 0; width: {logo_w}px; height: {logo_h}px; display: flex; align-items: center; justify-content: center; overflow: hidden; border-radius: 10px; box-shadow: 0 4px 12px rgba(15,42,74,0.18); border: 2px solid #C9973F;">
-                {"<img src='" + img_base64 + "' style='width: 100%; height: 100%; object-fit: " + logo_fit + "; display: block;'>" if img_base64 else "<h1 style='margin: 0;'>🏛️</h1>"}
-            </div>
-            <div style="display: flex; flex-direction: column; justify-content: center;">
-                <h3 style="margin: 0 !important; padding: 0 !important; color: #A97A25; font-weight: 700 !important; font-size: {mantra_font_px}px; letter-spacing: 0.5px;">{mantra}</h3>
-                <h1 style="margin: 5px 0 0 0 !important; padding: 0 !important; color: #0F2A4A; font-size: {title_font_px}px; font-weight: 700; border: none !important;">{sys_title}</h1>
-            </div>
-        </div>
-        <hr style="margin-top: 10px; margin-bottom: 25px; border: 0; border-top: 1px solid #DCE3EC;">
-        """
+        _mc_logo = (("<img src='" + img_base64 + "' style='width:100%;height:100%;object-fit:" + logo_fit + ";display:block;'>")
+                    if img_base64 else "<span style='font-size:46px'>⚖️</span>")
+        _mc_scales = (
+            '<svg viewBox="0 0 120 120" width="92" height="92" fill="none" stroke="#E9C989" stroke-width="3" '
+            'stroke-linecap="round" stroke-linejoin="round">'
+            '<circle cx="60" cy="12" r="4.5" fill="#E9C989"/>'
+            '<line x1="60" y1="16" x2="60" y2="100"/>'
+            '<line x1="20" y1="32" x2="100" y2="32"/>'
+            '<path d="M20 32 L8 66 M20 32 L34 66"/>'
+            '<path d="M100 32 L86 66 M100 32 L112 66"/>'
+            '<path d="M6 66 Q21 88 36 66 Z" fill="rgba(233,201,137,.28)"/>'
+            '<path d="M84 66 Q99 88 114 66 Z" fill="rgba(233,201,137,.28)"/>'
+            '<path d="M44 106 H76 M50 100 H70"/>'
+            '</svg>')
+        header_html = "".join([
+            '<div class="mc-hero">',
+            f'<div class="mc-logo" style="width:{logo_w}px;height:{logo_h}px;">{_mc_logo}</div>',
+            '<div class="mc-titles">',
+            f'<div class="mc-mantra" style="font-size:{mantra_font_px}px;">{mantra}</div>',
+            f'<div class="mc-title" style="font-size:{title_font_px}px;">MOOT COURT</div>',
+            f'<div class="mc-sub">{sys_title}</div>',
+            '<div class="mc-rule"><span></span>⚖️<span></span></div>',
+            '<div class="mc-tag">Justice · Advocacy · Excellence</div>',
+            '</div>',
+            f'<div class="mc-emblem">{_mc_scales}</div>',
+            '</div>',
+        ])
         st.markdown(header_html, unsafe_allow_html=True)
 
     # 📢 कॉलेज सूचना पटल (Official Notice Board)
@@ -4085,39 +4157,40 @@ if st.session_state.user_role is None:
                 st.info("इस Subject/Year के लिए अभी Syllabus उपलब्ध नहीं है।")
 
     if not st.session_state.show_login_form:
-        if st.button("🔐 Click Here to Open Secure Login System", type="primary", use_container_width=True):
-            st.session_state.show_login_form = True
-            st.rerun()
-            
+        with st.container(key="mc_open_btn"):
+            if st.button("⚖️ Enter the Court — Open Secure Login", type="primary", use_container_width=True):
+                st.session_state.show_login_form = True
+                st.rerun()
+
     if st.session_state.show_login_form:
-        st.markdown("---")
-        st.subheader("🔒 Enter Secure Gateway Credentials")
-        col_l1, col_l2 = st.columns(2)
-        
-        with col_l1:
+        st.markdown('<div class="mc-divider"><span></span>⚖️<span></span></div>', unsafe_allow_html=True)
+        with st.container(key="mc_login_card"):
+            st.markdown(
+                '<div class="mc-card-head"><div class="mc-card-ic">🔒</div><div>'
+                '<div class="mc-card-t">Hon\'ble Court — Secure Gateway</div>'
+                '<div class="mc-card-s">Court is in session. Please identify yourself to proceed.</div>'
+                '</div></div>', unsafe_allow_html=True)
+
             user_list_options = list(st.session_state.credentials.keys())
             def get_lbl(uid): return st.session_state.credentials[uid].get("label", uid)
-            user_input = st.selectbox("👤 Select Your User ID / Panel Account:", options=user_list_options, format_func=get_lbl)
-            
-        with col_l2:
-            password_input = st.text_input("🔑 Enter Secure Password:", type="password")
-            
-        c_btn1, c_btn2 = st.columns(2)
-        with c_btn1:
-            if st.button("🔓 Verify & Access System", type="primary", use_container_width=True):
-                if user_input in st.session_state.credentials and st.session_state.credentials[user_input]["password"] == password_input:
-                    st.session_state.user_role = st.session_state.credentials[user_input]["role"]
-                    st.session_state.logged_username = user_input
+            user_input = st.selectbox("👤 Counsel / Panel Account:", options=user_list_options, format_func=get_lbl)
+            password_input = st.text_input("🔑 Secure Passcode:", type="password", placeholder="Enter your passcode")
+
+            c_btn1, c_btn2 = st.columns(2)
+            with c_btn1:
+                if st.button("⚖️ Verify & Enter Court", type="primary", use_container_width=True):
+                    if user_input in st.session_state.credentials and st.session_state.credentials[user_input]["password"] == password_input:
+                        st.session_state.user_role = st.session_state.credentials[user_input]["role"]
+                        st.session_state.logged_username = user_input
+                        st.session_state.show_login_form = False
+                        st.success("✅ क्रेडेंशियल स्वीकृत! पैनल में प्रवेश किया जा रहा है...")
+                        st.rerun()
+                    else:
+                        st.error("❌ गलत पासवर्ड दर्ज किया गया है!")
+            with c_btn2:
+                if st.button("🚪 Leave Court", type="secondary", use_container_width=True):
                     st.session_state.show_login_form = False
-                    st.success("✅ क्रेडेंशियल स्वीकृत! पैनल में प्रवेश किया जा रहा है...")
                     st.rerun()
-                else:
-                    st.error("❌ गलत पासवर्ड दर्ज किया गया है!")
-                    
-        with c_btn2:
-            if st.button("❌ Close Login Windows", type="secondary", use_container_width=True):
-                st.session_state.show_login_form = False
-                st.rerun()
 
 # ==========================================================
 # 🧭 स्टेप 6: पोस्ट-लॉगिन वर्कस्पेस और पैनल राउटिंग इंजन
